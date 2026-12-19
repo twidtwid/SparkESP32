@@ -9,7 +9,7 @@ All notable changes to this project are documented here.
 - A new board: the LilyGo T-Display-S3-AMOLED-1.75, a round 466×466 AMOLED under a
   convex lens (`lilygo-esp32s3-amoled-1.75`). Its layout keeps to the circle the lens
   leaves readable: the CPU cores are a ring of segments around the edge, with everything
-  else inside it. It runs on the real board; the
+  else inside it. Checked on the real board over USB; the
   board's README lists what has and hasn't been checked.
 
 ## 1.4.3 — 2026-11-24

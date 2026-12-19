@@ -64,9 +64,9 @@ On the real board, 2026-12-18 (ESP-IDF 5.5.6), driven from a Mac:
   nothing overlapping or cut off
 - `rot none`, `rot ccw` and `rot cw` each answer `OK`, and a screenshot after each
   passes its CRC
-- the physical screen, in the owner's photo of a first, wider layout: lit, upright,
-  not mirrored, the colors right; the lens cut off the sides of that layout, which is
-  why this one keeps to a smaller circle
+- the physical screen, looked at by a person through the lens: lit, upright, not
+  mirrored, the colors right, and the ring layout readable. A first, wider layout had
+  its sides cut off by the lens, which is why this one keeps to a smaller circle
 
-Not yet: a look at the final layout through the lens, each rotation on the glass,
-Wi-Fi, the installer on a Spark, cold plug-ins, and settings surviving a reflash.
+Not yet: `rot none` and `rot ccw` on the glass, Wi-Fi, the installer on a Spark, cold
+plug-ins, and settings surviving a reflash.
