@@ -6,6 +6,7 @@ with a fake esptool). Stdlib only.
     python3 tests/test_boards.py
 """
 import os
+import math
 import pathlib
 import re
 import shutil
@@ -109,6 +110,34 @@ class ReferenceLayout(unittest.TestCase):
         found = {k: re.sub(r"\s+", "", v) for k, v in
                  re.findall(r"\.(\w+)\s*=\s*(\{[^}]*\}|\"[^\"]*\"|&?[\w-]+)", block)}
         self.assertEqual(found, self.FROZEN)
+
+
+class RoundLayout(unittest.TestCase):
+    """The 466x466 layout (the LilyGo under its lens): the heatmap is a ring around the
+    middle, and the gauges and tiles stay inside that ring."""
+
+    def test_the_gauges_and_tiles_are_inside_the_cores_ring(self):
+        src = (ROOT / "firmware" / "main" / "ui.c").read_text()
+        block = re.search(r"#elif BOARD_UI_W == 466 && BOARD_UI_H == 466.*?\n(.*?)\n#else", src,
+                          re.S).group(1)
+        v = dict(re.findall(r"\.(\w+)\s*=\s*(\{[^}]*\}|-?\d+)", block))
+
+        def num(k):
+            return int(v[k])
+
+        def lst(k):
+            return [int(x) for x in v[k].strip("{}").split(",")]
+
+        c = num("w") / 2
+        inside = num("cores_ring_r") - num("cores_ring_w")     # the ring's inner edge
+        self.assertLessEqual(num("cores_ring_r"), c)
+        for x, y in zip(lst("ring_cx"), lst("ring_cy"), strict=True):
+            self.assertLess(math.hypot(x - c, y - c) + num("ring_r"), inside)
+        t = num("tile_radius")                                  # a card's corners are rounded
+        for x, y in zip(lst("tile_x"), lst("tile_y"), strict=True):
+            for px in (x + t, x + num("tile_w") - t):
+                for py in (y + t, y + num("tile_h") - t):
+                    self.assertLess(math.hypot(px - c, py - c) + t, inside)
 
 
 class NewBoard(unittest.TestCase):

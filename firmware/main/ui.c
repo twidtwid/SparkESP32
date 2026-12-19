@@ -39,6 +39,11 @@ typedef struct {
     int tile_x[2], tile_y[2], tile_w, tile_h;   // temperature and power
     int tile_radius, tile_pad, tile_label_y, tile_value_y;
     const lv_font_t *tile_label_font, *tile_value_font;
+    bool centered;                          // a round screen: the name, the state and the
+                                            // heatmap's label go on the center line
+    int cores_ring_r, cores_ring_w;         // a round color screen: the heatmap is a ring of
+                                            // segments around the center, this far out and
+                                            // this thick, instead of a row (0: a row)
 } layout_t;
 
 #if BOARD_UI_W == 480 && BOARD_UI_H == 480        // the C6 AMOLED: square, roomy
@@ -107,6 +112,22 @@ static const layout_t LAYOUTS[] = {{
     .tile_x = {16, 16}, .tile_y = {610, 700}, .tile_w = 240, .tile_h = 82,
     .tile_radius = 10, .tile_pad = 12, .tile_label_y = 8, .tile_value_y = -8,
     .tile_label_font = &lv_font_montserrat_16, .tile_value_font = &lv_font_montserrat_36,
+}};
+#elif BOARD_UI_W == 466 && BOARD_UI_H == 466      // 1.75" round AMOLED under a convex lens (the LilyGo)
+// The glass is a circle of radius 233, but the lens over it magnifies the middle and
+// loses the rim: seen head-on, about 180 px around the center is readable. The cores
+// are a ring of segments at that edge, and everything else stacks on the center line
+// inside the ring: no row is wider than the ring's inside is at that row's far edge.
+static const layout_t LAYOUTS[] = {{
+    .w = 466, .h = 466, .centered = true, .cores_ring_r = 178, .cores_ring_w = 14,
+    .margin = 72, .title_y = 110, .title_w = 176, .title_font = &lv_font_montserrat_24,
+    .status_y = 142, .reason_y = 162, .dot = 10,
+    .ring_r = 48, .ring_w = 8, .ring_cx = {135, 233, 331}, .ring_cy = {242, 242, 242},
+    .ring_val_dy = -5, .ring_sub_dy = 14, .ring_title_dy = -7, .ring_val_font = &lv_font_montserrat_28,
+    .ring_sub_font = &lv_font_montserrat_12, .gpu_mhz_fmt = "%dMHz",   // a 4-digit clock fits this ring
+    .tile_x = {125, 235}, .tile_y = {296, 296}, .tile_w = 106, .tile_h = 58,
+    .tile_radius = 12, .tile_pad = 5, .tile_label_y = 5, .tile_value_y = -3,
+    .tile_label_font = &lv_font_montserrat_12, .tile_value_font = &lv_font_montserrat_24,
 }};
 #else
 #error "no UI layout for this board's BOARD_UI_W x BOARD_UI_H: add one here (docs/adding-a-device.md)"
@@ -182,6 +203,26 @@ static lv_obj_t *mklabel(lv_obj_t *p, const lv_font_t *f, lv_color_t c, const ch
     lv_label_set_text(l, t);
     return l;
 }
+
+#if !BOARD_DISPLAY_MONO
+// One core's segment of the heatmap ring (layout_t.cores_ring_r): an arc around the
+// middle of the canvas. layout_cells gives it its angles, update its color.
+static lv_obj_t *make_ring_cell(void)
+{
+    int r = L->cores_ring_r;
+    lv_obj_t *arc = lv_arc_create(s_scr);
+    lv_obj_set_size(arc, r * 2, r * 2);
+    lv_obj_set_pos(arc, L->w / 2 - r, L->h / 2 - r);
+    lv_arc_set_rotation(arc, 0);
+    lv_obj_remove_style(arc, NULL, LV_PART_KNOB);
+    lv_obj_remove_style(arc, NULL, LV_PART_INDICATOR);   // the segment is the arc's background
+    lv_obj_set_clickable(arc, false);
+    lv_obj_set_style_arc_width(arc, L->cores_ring_w, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(arc, false, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(arc, C_TRACK, LV_PART_MAIN);
+    return arc;
+}
+#endif
 
 // ring gauge i, centered at the layout's (cx,cy) with radius r, titled below
 static void make_ring(ring_t *rg, int i, const char *title)
@@ -302,7 +343,8 @@ void ui_init(const char *name)
     // one line tall: without a height, DOTS wraps a long name ("dgx-spark-lab-bench-07",
     // "Lab Spark Upstairs Bench") onto more lines, down into the rings, instead of cutting it
     lv_obj_set_height(s_name, lv_font_get_line_height(L->title_font));
-    lv_obj_set_pos(s_name, L->margin, L->title_y);
+    lv_obj_set_pos(s_name, L->centered ? (L->w - L->title_w) / 2 : L->margin, L->title_y);
+    if (L->centered) lv_obj_set_style_text_align(s_name, LV_TEXT_ALIGN_CENTER, 0);
     ui_set_name(name);
 
     s_dot = lv_obj_create(s_scr);
@@ -315,17 +357,34 @@ void ui_init(const char *name)
     lv_obj_set_style_border_color(s_dot, C_TRACK, 0);
 #endif
     s_livetext = mklabel(s_scr, &lv_font_montserrat_16, C_DIM, "WAITING");
-    lv_obj_align(s_livetext, LV_ALIGN_TOP_RIGHT, -L->margin, L->status_y);
     s_srctext = mklabel(s_scr, &lv_font_montserrat_14, C_DIM, "");
-    lv_obj_align(s_srctext, LV_ALIGN_TOP_RIGHT, -L->margin, L->reason_y);
+    if (L->centered) {
+        // the dot sits left of the state's text (update): shift the text by half of
+        // the dot and its gap, so the two together are centered
+        lv_obj_align(s_livetext, LV_ALIGN_TOP_MID, (L->dot + 10) / 2, L->status_y);
+        lv_obj_align(s_srctext, LV_ALIGN_TOP_MID, 0, L->reason_y);
+    } else {
+        lv_obj_align(s_livetext, LV_ALIGN_TOP_RIGHT, -L->margin, L->status_y);
+        lv_obj_align(s_srctext, LV_ALIGN_TOP_RIGHT, -L->margin, L->reason_y);
+    }
 
     make_ring(&s_cpu, 0, "CPU");
     make_ring(&s_gpu, 1, "GPU");
     make_ring(&s_mem, 2, "MEM");
 
-    lv_obj_t *ch = mklabel(s_scr, &lv_font_montserrat_14, C_DIM, "CPU CORES");
-    lv_obj_set_pos(ch, L->margin, L->cores_y);
+    if (!L->cores_ring_r) {                        // a ring around everything needs no label
+        lv_obj_t *ch = mklabel(s_scr, &lv_font_montserrat_14, C_DIM, "CPU CORES");
+        if (L->centered) lv_obj_align(ch, LV_ALIGN_TOP_MID, 0, L->cores_y);
+        else lv_obj_set_pos(ch, L->margin, L->cores_y);
+    }
     for (int i = 0; i < SPARK_MAX_CORES; i++) {
+#if !BOARD_DISPLAY_MONO
+        if (L->cores_ring_r) {
+            s_cells[i] = make_ring_cell();
+            lv_obj_set_hidden(s_cells[i], true);
+            continue;
+        }
+#endif
         lv_obj_t *c = lv_obj_create(s_scr);
         lv_obj_remove_style_all(c);
         lv_obj_set_style_radius(c, 3, 0);
@@ -356,6 +415,19 @@ void ui_init(const char *name)
 // one row across the width, inside the page margins
 static void layout_cells(int n)
 {
+#if !BOARD_DISPLAY_MONO
+    if (L->cores_ring_r) {
+        // n segments clockwise from 12 o'clock (270 in LVGL's angles), 2 degrees apart
+        for (int i = 0; i < SPARK_MAX_CORES; i++) {
+            bool show = i < n;
+            if (show) lv_arc_set_bg_angles(s_cells[i], (270 + i * 360 / n + 1) % 360,
+                                           (270 + (i + 1) * 360 / n - 1) % 360);
+            lv_obj_set_hidden(s_cells[i], !show);
+        }
+        s_ncells = n;
+        return;
+    }
+#endif
     const int x0 = L->margin, right = L->w - L->margin;
     int w = n ? (right - x0 - L->cells_gap * (n - 1)) / n : 0;   // n <= 32 keeps w >= 8
     for (int i = 0; i < SPARK_MAX_CORES; i++) {
@@ -465,7 +537,9 @@ static void update(bool now)
         int inner = L->cells_h - 2;                 // inside the 1 px outline
         lv_obj_set_height(s_fills[i], fresh ? inner * g_spark.cores[i] / 100 : 0);
 #else
-        lv_obj_set_style_bg_color(s_cells[i], fresh ? heat_color(g_spark.cores[i]) : C_TRACK, 0);
+        lv_color_t heat = fresh ? heat_color(g_spark.cores[i]) : C_TRACK;
+        if (L->cores_ring_r) lv_obj_set_style_arc_color(s_cells[i], heat, LV_PART_MAIN);
+        else lv_obj_set_style_bg_color(s_cells[i], heat, 0);
 #endif
     }
 

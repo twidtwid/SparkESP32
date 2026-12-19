@@ -20,14 +20,15 @@ Fetched at build time by the ESP-IDF component manager (pinned per board in
 |---|---|---|
 | [ESP-IDF](https://github.com/espressif/esp-idf) (Espressif) | 5.5.6 | Apache-2.0. Its bundled components (FreeRTOS, lwIP, mbedTLS, newlib, wpa_supplicant and others) carry their own permissive licenses, listed in [ESP-IDF's copyright notice](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32c6/COPYRIGHT.html) |
 | [LVGL](https://github.com/lvgl/lvgl) | 9.6.0 | MIT |
-| [esp_lvgl_adapter](https://components.espressif.com/components/espressif/esp_lvgl_adapter) (Espressif) | 0.7.9 | Apache-2.0. ESP32-C6 AMOLED only |
+| [esp_lvgl_adapter](https://components.espressif.com/components/espressif/esp_lvgl_adapter) (Espressif) | 0.7.9 | Apache-2.0. The two AMOLED boards only |
 | [esp_lcd_sh8601](https://components.espressif.com/components/espressif/esp_lcd_sh8601) (Espressif) | 2.0.1 | Apache-2.0. ESP32-C6 AMOLED only |
+| [esp_lcd_co5300](https://components.espressif.com/components/espressif/esp_lcd_co5300) (Espressif) | 2.2.0 | Apache-2.0. LilyGo round AMOLED only |
 | [esp_lcd_ili9341](https://components.espressif.com/components/espressif/esp_lcd_ili9341) (Espressif) | 2.1.0 | Apache-2.0. ES3C28P only |
-| [cmake_utilities](https://components.espressif.com/components/espressif/cmake_utilities) (Espressif) | 0.5.3 | Apache-2.0. Build-time CMake helpers the two panel drivers use; no code in the image |
+| [cmake_utilities](https://components.espressif.com/components/espressif/cmake_utilities) (Espressif) | 0.5.3 | Apache-2.0. Build-time CMake helpers the panel drivers use; no code in the image |
 
 The ESP32-S3 reflective-LCD build uses only ESP-IDF and LVGL from this table.
 
-On the C6 build, the adapter also pulls in, as build-time dependencies, Espressif's `esp_lv_fs`,
+On the two AMOLED builds, the adapter also pulls in, as build-time dependencies, Espressif's `esp_lv_fs`,
 `esp_lv_decoder`, `esp_mmap_assets`, `button`, `knob`, `esp_lcd_touch`, `esp_new_jpeg`
 and their `freetype`, `libpng`, `zlib` and `qoi` ports. SparkESP32 calls none of them,
 and the linker drops them: none of their symbols are in `sparkesp32.elf`. They're listed
@@ -81,3 +82,4 @@ project, and owes a lot to the people who published those facts.
 | Waveshare ESP32-S3-RLCD-4.2 | Waveshare's [documentation](https://docs.waveshare.com/ESP32-S3-RLCD-4.2) and [ESP-IDF examples](https://github.com/waveshareteam/ESP32-S3-RLCD-4.2) (Apache-2.0), and the [Zephyr project's devicetree](https://github.com/zephyrproject-rtos/zephyr/tree/main/boards/waveshare/esp32s3_rlcd_4_2) for the board (Apache-2.0), for the ST7306 register values. No code was copied |
 | Elecrow CrowPanel ESP32 4.2" E-Paper (V1.2) | Elecrow's [V1.2 Arduino examples, ESPHome component and factory image](https://github.com/Elecrow-RD/CrowPanel-ESP32-4.2-E-paper-HMI-Display-with-400-300) (no license stated) for the pins, the panel setup and the DU/GC waveform values. Facts only: no code was copied |
 | Elecrow CrowPanel ESP32 5.79" E-Paper | Elecrow's [factory source and schematic](https://github.com/Elecrow-RD/CrowPanel-ESP32-5.79-E-paper-HMI-Display-with-272-792) (no license stated) for the pins and the panel power switch; [esphome-crowpanel-579](https://github.com/samperk1/esphome-crowpanel-579) by Sam Perkins (MIT) for the two controllers' RAM windows and the seam; [GxEPD2](https://github.com/ZinggJM/GxEPD2)'s GDEY0579T93 driver by Jean-Marc Zingg (GPL-3.0) and Solomon Systech's SSD1683 datasheet for the refresh commands. Facts only: no code was copied |
+| LilyGo T-Display-S3-AMOLED-1.75 | LilyGo's [repository](https://github.com/Xinyuan-LilyGO/T-Display-S3-AMOLED-1.43-1.75) (MIT): `pin_config.h` and the factory example for the pins, the panel's power enable and its column offset, and the factory image that identified the board. Facts only: no code was copied |

@@ -45,6 +45,7 @@ releases.
 | [Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.com/esp32-s3-rlcd-4.2.htm) | 4.2" black-and-white reflective LCD, landscape, no backlight. Same features in a bold mono layout. |
 | [Elecrow CrowPanel ESP32 4.2" E-Paper](https://www.elecrow.com/crowpanel-esp32-4-2-e-paper-hmi-display-with-400-300-resolution-black-white-color-driven-by-spi-interface.html) (V1.2, green sticker on the back) | 4.2" 400×300 black-and-white e-paper. Updates every 10 s without flashing, like the 5.79". |
 | [Elecrow CrowPanel ESP32 5.79" E-Paper](https://www.elecrow.com/crowpanel-esp32-5-79-e-paper-hmi-display-with-272-792-resolution-black-white-color-driven-by-spi-interface.html) | 5.79" 792×272 black-and-white e-paper: wide, or tall to stand on its end. Updates every 10 s without flashing; a state change shows at once. |
+| [LilyGo T-Display-S3-AMOLED-1.75](https://github.com/Xinyuan-LilyGO/T-Display-S3-AMOLED-1.43-1.75) (convex lens) | 1.75" round 466×466 color AMOLED under a lens, in a ball-shaped housing. Readable only head-on: more fun than practical. |
 
 <p>
   <img src="assets/boards/waveshare-esp32c6-amoled-2.16.png" alt="C6 AMOLED demo screen, 480x480" height="200">
@@ -55,6 +56,7 @@ releases.
   <img src="assets/boards/elecrow-esp32s3-epaper-5.79.png" alt="Elecrow e-paper demo screen, 792x272 black and white" height="160">
   <img src="assets/boards/elecrow-esp32s3-epaper-5.79-tall.png" alt="Elecrow e-paper demo screen, tall, 272x792" height="160">
   <img src="assets/boards/elecrow-esp32s3-epaper-4.2.png" alt="Elecrow 4.2 e-paper demo screen, 400x300 black and white" height="160">
+  <img src="assets/boards/lilygo-esp32s3-amoled-1.75.png" alt="LilyGo round AMOLED demo screen, 466x466" height="160">
 </p>
 
 The same demo data on each board (`tools/devctl.py demoshot`; the RLCD's and the
@@ -63,8 +65,8 @@ e-papers' are what their 1-bit panels show).
 The installer recognizes the board from its firmware or its chip and flashes the right
 image. The S3 boards share a chip, so a brand-new S3 board needs its id once:
 `sudo ./install.sh --board lcdwiki-esp32s3-tft-2.8`,
-`--board waveshare-esp32s3-rlcd-4.2`, `--board elecrow-esp32s3-epaper-5.79` or
-`--board elecrow-esp32s3-epaper-4.2`. To stand
+`--board waveshare-esp32s3-rlcd-4.2`, `--board elecrow-esp32s3-epaper-5.79`,
+`--board elecrow-esp32s3-epaper-4.2` or `--board lilygo-esp32s3-amoled-1.75`. To stand
 the e-paper on its short end (tall, USB-C on the right), add `--rotation ccw`.
 
 **Your board isn't here?** If it has an ESP32-C3, C5, C6 or S3 with native USB (or a

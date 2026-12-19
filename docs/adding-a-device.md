@@ -16,6 +16,7 @@ more boards show the two usual ways to drive a panel:
 | [Waveshare ESP32-S3-RLCD-4.2](../firmware/boards/waveshare-esp32s3-rlcd-4.2) | A panel with no `esp_lcd` driver: a hand-written ST7306 driver for a 1-bit reflective LCD, and a mono theme. | Verified on hardware |
 | [Elecrow CrowPanel 4.2" E-Paper](../firmware/boards/elecrow-esp32s3-epaper-4.2) | The same e-paper task on another controller family (UltraChip style), which sleeps between refreshes; and a vendor with two hardware versions under one name, told apart by the factory image. | Verified on hardware |
 | [Elecrow CrowPanel 5.79" E-Paper](../firmware/boards/elecrow-esp32s3-epaper-5.79) | E-paper: two cascaded SSD1683 controllers, partial refreshes at a slower cadence, a wide and a tall canvas, and a USB-UART bridge (CH340) instead of the chip's own USB. | Verified on hardware |
+| [LilyGo T-Display-S3-AMOLED-1.75](../firmware/boards/lilygo-esp32s3-amoled-1.75) | A round screen: a layout that keeps to a circle, centered (`.centered`), with the core heatmap as a ring around it (`.cores_ring_r`). The C6's display code on another QSPI AMOLED controller (`esp_lcd_co5300`). | Runs on hardware |
 
 AI agents: [AGENTS.md](../AGENTS.md#adding-a-new-device) has the same steps as a checklist.
 To submit a board, see [CONTRIBUTING.md](../CONTRIBUTING.md#adding-a-new-device).
