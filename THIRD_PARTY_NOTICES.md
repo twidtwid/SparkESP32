@@ -19,7 +19,7 @@ Fetched at build time by the ESP-IDF component manager (pinned per board in
 | Project | Version | License |
 |---|---|---|
 | [ESP-IDF](https://github.com/espressif/esp-idf) (Espressif) | 5.5.6 | Apache-2.0. Its bundled components (FreeRTOS, lwIP, mbedTLS, newlib, wpa_supplicant and others) carry their own permissive licenses, listed in [ESP-IDF's copyright notice](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32c6/COPYRIGHT.html) |
-| [LVGL](https://github.com/lvgl/lvgl) | 9.6.0 | MIT |
+| [LVGL](https://github.com/lvgl/lvgl) | 9.6.0 (9.6.1 on the LilyGo round AMOLED) | MIT |
 | [esp_lvgl_adapter](https://components.espressif.com/components/espressif/esp_lvgl_adapter) (Espressif) | 0.7.9 | Apache-2.0. The two AMOLED boards only |
 | [esp_lcd_sh8601](https://components.espressif.com/components/espressif/esp_lcd_sh8601) (Espressif) | 2.0.1 | Apache-2.0. ESP32-C6 AMOLED only |
 | [esp_lcd_co5300](https://components.espressif.com/components/espressif/esp_lcd_co5300) (Espressif) | 2.2.0 | Apache-2.0. LilyGo round AMOLED only |
