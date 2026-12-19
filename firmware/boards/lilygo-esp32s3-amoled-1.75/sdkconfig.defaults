@@ -1,0 +1,13 @@
+# LilyGo T-Display-S3-AMOLED-1.75: ESP32-S3 (R8), 16 MB flash. Its 8 MB PSRAM stays
+# off: the firmware doesn't need it.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/lilygo-esp32s3-amoled-1.75/partitions.csv"
+
+# console on the native USB-Serial/JTAG port (the agent's USB transport)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# the 466x466 round layout's tile values and small labels (firmware/main/ui.c)
+CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_12=y

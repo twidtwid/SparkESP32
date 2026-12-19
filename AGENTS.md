@@ -112,6 +112,7 @@ firmware/                  ESP-IDF 5.5 project; the board picks the chip
     waveshare-esp32c6-amoled-2.16/   the reference board, and the default
     lcdwiki-esp32s3-tft-2.8/         ESP32-S3, 2.8" color SPI TFT (esp_lcd_ili9341)
     waveshare-esp32s3-rlcd-4.2/      ESP32-S3, 1-bit reflective LCD (hand-written driver)
+    lilygo-esp32s3-amoled-1.75/      ESP32-S3, round QSPI AMOLED under a lens (esp_lcd_co5300)
 tests/                     host tests: agent + tools, boards + installer detection (Python);
                            parser and state machines (C)
 assets/boards/<id>.png     each board's demo screenshot

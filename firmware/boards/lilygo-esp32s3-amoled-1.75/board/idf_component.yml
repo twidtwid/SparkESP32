@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.5.5"
+  espressif/esp_lcd_co5300: "^2.2.0"
+  espressif/esp_lvgl_adapter: "^0.7.9"
+  lvgl/lvgl: "^9.6.0"
