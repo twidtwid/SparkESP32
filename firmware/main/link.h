@@ -40,6 +40,7 @@ typedef enum {           // why joins are failing, for the screen
 
 typedef struct {
     link_state_t state;
+    uint32_t generation;     // changes on a transition, URL edit or address change
     uint32_t since_ms;       // when `state` was entered
     uint32_t next_try_ms;    // BACKOFF only: when to try again
     uint32_t backoff_ms;     // the wait after the next failed join
@@ -49,10 +50,13 @@ typedef struct {
 
 void link_reset(link_t *l, uint32_t now);              // boot, new config, scan done: start over
 bool link_tick(link_t *l, uint32_t now);               // 1 Hz; true = start a join to SSID `cur`
-void link_joined(link_t *l, uint32_t now);             // got an IP
+bool link_joined(link_t *l, uint32_t now);             // true only on the first IP of a live join
 void link_disconnected(link_t *l, int reason, uint32_t now);
 void link_join_not_started(link_t *l, uint32_t now);   // the driver refused to start the join
 void link_scan(link_t *l, uint32_t now);               // `wifi scan` takes the radio
+
+void link_invalidate_polls(link_t *l);                 // endpoint changed, link still up
+bool link_poll_current(const link_t *l, uint32_t generation, uint32_t usb_age_ms);
 
 link_problem_t link_problem(const link_t *l);
 const char    *link_state_name(link_state_t s);

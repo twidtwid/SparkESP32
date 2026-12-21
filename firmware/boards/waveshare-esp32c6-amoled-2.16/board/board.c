@@ -102,7 +102,7 @@ static esp_err_t lcd_init(void)
         .vendor_config = &vendor,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_sh8601(s_io, &dev, &s_panel), TAG, "panel");
-    pmic_lcd_power_cycle();
+    ESP_RETURN_ON_ERROR(pmic_lcd_power_cycle(), TAG, "panel power");
     return esp_lcd_panel_init(s_panel);
 }
 

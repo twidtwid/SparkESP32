@@ -18,7 +18,6 @@
 #include "ui.h"
 
 #include <ctype.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -40,28 +39,45 @@ static const char *TAG = "net";
 #define URL_MAX          127
 #define HTTP_TIMEOUT_MS  2500
 
-static SemaphoreHandle_t s_mtx;      // guards the config, s_link and s_last_err
+static SemaphoreHandle_t s_mtx;      // guards config, link, feed and poll diagnostics
+static SemaphoreHandle_t s_radio;    // serializes driver calls across supervisor and console
+static SemaphoreHandle_t s_stopped;  // default event loop has processed STA_STOP
+static enum { RADIO_STOPPED, RADIO_READY, RADIO_USED, RADIO_STOPPING } s_radio_state;
 static esp_netif_t *s_netif;
 
 static char s_ssids[MAX_SSIDS][SSID_MAX + 1];
 static char s_pass[PASS_MAX + 1];
 static char s_url[URL_MAX + 1];
 static link_t s_link;                // the link's state machine (and the SSID count)
-static volatile feed_t s_feed;       // how the last poll went
+static feed_t s_feed;                // how the last poll went
 static char s_last_err[64];
 static unsigned s_poll_ok, s_poll_err;
 
 #define LOCK()   xSemaphoreTake(s_mtx, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGive(s_mtx)
 
-static void set_err(const char *fmt, ...)
+// ESP-IDF events carry no attempt ID. Before reusing the radio, stop the
+// previous station and wait for the default handlers to tear down DHCP and
+// drain its queued events. A timeout leaves the stop pending for the next tick.
+// Caller holds s_radio, never s_mtx (the event loop needs it).
+static esp_err_t radio_ready(void)
 {
-    va_list ap;
-    va_start(ap, fmt);
-    LOCK();
-    vsnprintf(s_last_err, sizeof(s_last_err), fmt, ap);
-    UNLOCK();
-    va_end(ap);
+    if (s_radio_state == RADIO_USED) {
+        esp_err_t err = esp_wifi_stop();
+        if (err != ESP_OK) return err;
+        s_radio_state = RADIO_STOPPING;
+    }
+    if (s_radio_state == RADIO_STOPPING) {
+        if (xSemaphoreTake(s_stopped, pdMS_TO_TICKS(2000)) != pdTRUE) return ESP_ERR_TIMEOUT;
+        s_radio_state = RADIO_STOPPED;
+    }
+    if (s_radio_state == RADIO_STOPPED) {
+        esp_err_t err = esp_wifi_start();
+        if (err != ESP_OK) return err;
+        esp_wifi_set_ps(WIFI_PS_NONE);          // avoid RX latency spikes
+        s_radio_state = RADIO_READY;
+    }
+    return ESP_OK;
 }
 
 // ---------------------------------------------------------------- config
@@ -84,7 +100,7 @@ static int split_ssids(const char *csv, char out[MAX_SSIDS][SSID_MAX + 1])
     return n;
 }
 
-// The one place the saved config becomes the RAM copy the supervisor uses.
+// Publish the config and invalidate the old attempt in one critical section.
 static void load_cfg(void)
 {
     char csv[MAX_SSIDS * (SSID_MAX + 1) + 1];
@@ -93,16 +109,25 @@ static void load_cfg(void)
     int n = csv[0] ? split_ssids(csv, tmp) : 0;
     LOCK();
     s_link.nssids = n > 0 ? n : 0;
-    if (s_link.cur >= s_link.nssids) s_link.cur = 0;
     memcpy(s_ssids, tmp, sizeof(tmp));
     memset(s_pass, 0, sizeof(s_pass));           // don't leave an old passphrase's tail in RAM
     settings_get("pass", s_pass, sizeof(s_pass), "");
     settings_get("url", s_url, sizeof(s_url), "");
+    link_reset(&s_link, spark_now_ms());
+    s_feed = FEED_NONE;
     UNLOCK();
 }
 
-bool net_wifi_configured(void) { return s_link.nssids > 0; }
-bool net_url_configured(void) { return s_url[0] != 0; }
+bool net_wifi_configured(void) { return net_link().nssids > 0; }
+
+bool net_url_configured(void)
+{
+    if (!s_mtx) return false;
+    LOCK();
+    bool configured = s_url[0] != 0;
+    UNLOCK();
+    return configured;
+}
 
 link_t net_link(void)
 {
@@ -113,8 +138,16 @@ link_t net_link(void)
     return l;
 }
 
-bool   net_wifi_is_connected(void) { return net_link().state == LINK_CONNECTED; }
-feed_t net_feed(void) { return s_feed; }
+bool net_wifi_is_connected(void) { return net_link().state == LINK_CONNECTED; }
+
+feed_t net_feed(void)
+{
+    if (!s_mtx) return FEED_NONE;
+    LOCK();
+    feed_t feed = s_feed;
+    UNLOCK();
+    return feed;
+}
 
 // Build the driver config for the current SSID. Caller holds s_mtx.
 static void build_config(wifi_config_t *wc)
@@ -128,23 +161,23 @@ static void build_config(wifi_config_t *wc)
     wc->sta.pmf_cfg.capable = true;
 }
 
-// Drop the current link and let the supervisor start over with the new config.
-static void restart_link(void)
-{
-    LOCK();
-    link_reset(&s_link, spark_now_ms());
-    UNLOCK();
-    esp_wifi_disconnect();
-}
-
 // Persist one setting, reload the RAM config, and (for link settings) rejoin.
 static esp_err_t save(const char *key, const char *val, bool relink)
 {
+    xSemaphoreTake(s_radio, portMAX_DELAY);
     esp_err_t err = settings_set(key, val);
-    if (err != ESP_OK) return err;
-    load_cfg();
-    if (relink) restart_link();
-    return ESP_OK;
+    if (err == ESP_OK && relink) {
+        load_cfg();
+        err = radio_ready();
+    } else if (err == ESP_OK) {
+        LOCK();
+        strlcpy(s_url, val, sizeof(s_url));
+        link_invalidate_polls(&s_link);
+        s_feed = FEED_NONE;
+        UNLOCK();
+    }
+    xSemaphoreGive(s_radio);
+    return err;
 }
 
 esp_err_t net_set_ssids(const char *csv)
@@ -170,19 +203,23 @@ esp_err_t net_set_url(const char *url)
 
 esp_err_t net_clear(void)
 {
+    xSemaphoreTake(s_radio, portMAX_DELAY);
     esp_err_t err = settings_set("ssids", NULL);
     if (err == ESP_OK) err = settings_set("pass", NULL);
     if (err == ESP_OK) err = settings_set("url", NULL);
     load_cfg();                                    // whatever NVS now holds
-    restart_link();
-    return err;
+    esp_err_t reset = radio_ready();
+    xSemaphoreGive(s_radio);
+    return err == ESP_OK ? reset : err;
 }
 
 // ---------------------------------------------------------------- wifi events
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+        xSemaphoreGive(s_stopped);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
         int reason = d ? d->reason : 0;
         LOCK();
@@ -192,18 +229,38 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         UNLOCK();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        esp_netif_ip_info_t current;
+        if (!e || e->esp_netif != s_netif || !e->ip_info.ip.addr ||
+            esp_netif_get_ip_info(s_netif, &current) != ESP_OK || current.ip.addr != e->ip_info.ip.addr)
+            return;
         LOCK();
-        link_joined(&s_link, spark_now_ms());
-        ESP_LOGI(TAG, "joined '%s', ip " IPSTR, s_ssids[s_link.cur], IP2STR(&e->ip_info.ip));
+        if (link_joined(&s_link, spark_now_ms())) {
+            s_feed = FEED_NONE;
+            ESP_LOGI(TAG, "joined '%s', ip " IPSTR, s_ssids[s_link.cur], IP2STR(&e->ip_info.ip));
+        } else if (s_link.state == LINK_CONNECTED && e->ip_changed) {
+            link_invalidate_polls(&s_link);     // existing sockets used the previous address
+        }
         UNLOCK();
-        s_feed = FEED_NONE;                        // a new link: nothing known about the agent yet
     }
 }
 
-// Called once a second from the net task. Decides under the lock, then talks
-// to the driver outside it (the event handler needs the same lock).
+// Caller holds s_radio. Only enter JOINING after the old events have drained.
 static void supervise_link(void)
 {
+    LOCK();
+    if (s_link.state == LINK_JOINING) link_tick(&s_link, spark_now_ms());  // timeout
+    bool idle = s_link.state == LINK_BACKOFF || s_link.state == LINK_UNCONFIGURED;
+    UNLOCK();
+    if (!idle) return;
+
+    esp_err_t err = radio_ready();
+    if (err != ESP_OK) {
+        LOCK();
+        snprintf(s_last_err, sizeof(s_last_err), "radio reset %s", esp_err_to_name(err));
+        UNLOCK();
+        return;
+    }
+
     wifi_config_t wc;
     LOCK();
     int was = s_link.cur;
@@ -215,14 +272,17 @@ static void supervise_link(void)
     UNLOCK();
     if (!join) return;
 
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
-    if (err == ESP_OK) err = esp_wifi_connect();
+    err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err == ESP_OK) {
+        s_radio_state = RADIO_USED;
+        err = esp_wifi_connect();
+    }
     memset(&wc, 0, sizeof(wc));                    // don't leave the passphrase on the stack
     if (err != ESP_OK) {
         LOCK();
         link_join_not_started(&s_link, spark_now_ms());
+        snprintf(s_last_err, sizeof(s_last_err), "connect %s", esp_err_to_name(err));
         UNLOCK();
-        set_err("connect %s", esp_err_to_name(err));
     }
 }
 
@@ -232,10 +292,10 @@ typedef struct {
     bool connected;      // the TCP connection was made
     int sock_errno;      // why not, if it wasn't
     int status;          // HTTP status, 0 if none came back
+    char error[sizeof(s_last_err)];
 } poll_info_t;
 
-// GET the agent's /stat into buf. Returns the body length, or -1 (and sets
-// s_last_err); *pi says how far it got, for feed_classify().
+// Keep errors local too: the endpoint may have changed while HTTP blocked.
 static int http_get(const char *url, char *buf, int cap, poll_info_t *pi)
 {
     *pi = (poll_info_t){0};
@@ -246,7 +306,7 @@ static int http_get(const char *url, char *buf, int cap, poll_info_t *pi)
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) { set_err("http init"); return -1; }
+    if (!c) { strlcpy(pi->error, "http init", sizeof(pi->error)); return -1; }
     int n = -1;
     esp_err_t err = esp_http_client_open(c, 0);
     if (err == ESP_OK) {
@@ -254,70 +314,91 @@ static int http_get(const char *url, char *buf, int cap, poll_info_t *pi)
         int64_t clen = esp_http_client_fetch_headers(c);
         int st = pi->status = esp_http_client_get_status_code(c);
         if (st != 200) {
-            set_err("http %d", st);   // 503 = agent stale
+            snprintf(pi->error, sizeof(pi->error), "http %d", st);   // 503 = agent stale
         } else if (clen <= 0 || clen >= cap) {
-            set_err("bad length %lld", (long long)clen);
+            snprintf(pi->error, sizeof(pi->error), "bad length %lld", (long long)clen);
         } else {
             int tot = esp_http_client_read_response(c, buf, (int)clen);
             if (tot < 0) tot = 0;
             buf[tot] = 0;
             if (tot == clen) n = tot;
-            else set_err("short body %d/%lld", tot, (long long)clen);
+            else snprintf(pi->error, sizeof(pi->error), "short body %d/%lld", tot, (long long)clen);
         }
     } else {
         pi->sock_errno = esp_http_client_get_errno(c);
-        set_err("connect %s (errno %d)", esp_err_to_name(err), pi->sock_errno);
+        snprintf(pi->error, sizeof(pi->error), "connect %s (errno %d)", esp_err_to_name(err), pi->sock_errno);
     }
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
     return n;
 }
 
+// Caller holds display_lock. UINT32_MAX means USB is not feeding.
+static uint32_t usb_age_ms(void)
+{
+    return g_spark.source == SRC_USB ? spark_age_ms() : UINT32_MAX;
+}
+
 static void poll_once(void)
 {
     static char body[512];
     char url[URL_MAX + 8];                         // + "?v=N"
+    // Take display_lock before s_mtx, the same order as ui_status().
+    if (display_lock(500) != ESP_OK) return;
     LOCK();
+    uint32_t generation = s_link.generation;
+    bool poll = s_url[0] && link_poll_current(&s_link, generation, usb_age_ms());
     strlcpy(url, s_url, sizeof(url));
     UNLOCK();
-    if (!url[0] || !net_wifi_is_connected()) return;
+    display_unlock();
+    if (!poll) return;
     // Ask for the newest protocol the parser reads. Agents from before v2 ignore the query
     // and answer v1, which the parser still takes (docs/protocol.md).
     size_t n = strlen(url);
     snprintf(url + n, sizeof(url) - n, "%cv=%d", strchr(url, '?') ? '&' : '?', SPARK_PROTO);
 
-    if (display_lock(500) != ESP_OK) return;
-    bool usb_fresh = g_spark.valid && g_spark.source == SRC_USB && spark_age_ms() < SPARK_USB_FRESH_MS;
-    display_unlock();
-    if (usb_fresh) return;                         // USB wins
-
     poll_info_t pi;
-    int rc = -1;
-    if (http_get(url, body, sizeof(body), &pi) > 0) {
-        char *argv[12];             // a v2 line is 11 tokens; one more catches a longer one
-        int argc = 0;
+    char *argv[12];             // a v2 line is 11 tokens; one more catches a longer one
+    int argc = 0;
+    int len = http_get(url, body, sizeof(body), &pi);
+    if (len > 0) {
         char *tok = NULL;
         for (char *t = strtok_r(body, " \t\r\n", &tok); t && argc < 12; t = strtok_r(NULL, " \t\r\n", &tok))
             argv[argc++] = t;
-        // too many fields is usually an agent speaking an older protocol: say so plainly
-        const char *why = "too many fields: update the agent";
-        if (argc < 12) {
-            if (display_lock(1000) != ESP_OK) { s_poll_err++; return; }
-            rc = spark_apply_args(argc, argv, SRC_WIFI, &why);
-            if (rc == 0) ui_update();
-            display_unlock();
-        }
-        if (rc != 0) set_err("bad stat line (%s)", why);
     }
-    s_feed = feed_classify(pi.connected, pi.sock_errno, pi.status, rc == 0);
-    if (rc == 0) s_poll_ok++;
-    else s_poll_err++;
+
+    // Validate and commit as one operation with respect to both USB and
+    // reconfiguration. An obsolete response must not affect diagnostics either.
+    if (display_lock(1000) != ESP_OK) return;
+    LOCK();
+    if (!link_poll_current(&s_link, generation, usb_age_ms())) {
+        UNLOCK();
+        display_unlock();
+        return;
+    }
+    bool parsed = false;
+    if (len > 0) {
+        const char *why = "too many fields: update the agent";
+        parsed = argc < 12 && spark_apply_args(argc, argv, SRC_WIFI, &why) == 0;
+        if (!parsed) snprintf(pi.error, sizeof(pi.error), "bad stat line (%s)", why);
+    }
+    s_feed = feed_classify(pi.connected, pi.sock_errno, pi.status, parsed);
+    if (parsed) s_poll_ok++;
+    else {
+        s_poll_err++;
+        strlcpy(s_last_err, pi.error, sizeof(s_last_err));
+    }
+    UNLOCK();                                  // ui_update reads the link
+    if (parsed) ui_update();
+    display_unlock();
 }
 
 static void net_task(void *arg)
 {
     while (1) {
+        xSemaphoreTake(s_radio, portMAX_DELAY);
         supervise_link();
+        xSemaphoreGive(s_radio);
         poll_once();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -340,6 +421,9 @@ static void purge_driver_copy(void)
 void net_start(void)
 {
     s_mtx = xSemaphoreCreateMutex();
+    s_radio = xSemaphoreCreateMutex();
+    s_stopped = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_mtx && s_radio && s_stopped ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_netif = esp_netif_create_default_wifi_sta();
@@ -349,18 +433,15 @@ void net_start(void)
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     purge_driver_copy();
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_STOP,
+                                                        wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                                         wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                         wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     load_cfg();
-    LOCK();
-    link_reset(&s_link, spark_now_ms());
-    UNLOCK();
-    ESP_ERROR_CHECK(esp_wifi_start());          // started even unconfigured so `wifi scan` works
-    // Mains-powered display: modem power-save only adds RX latency spikes.
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_ERROR_CHECK(radio_ready());             // started even unconfigured so `wifi scan` works
     ESP_LOGI(TAG, "wifi up: %d ssid(s), url %s", s_link.nssids, s_url[0] ? s_url : "(unset)");
 
     xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 4, NULL, 0);
@@ -412,13 +493,14 @@ static const char *auth_name(wifi_auth_mode_t m)
 
 esp_err_t net_scan_print(void)
 {
+    xSemaphoreTake(s_radio, portMAX_DELAY);
     LOCK();
     link_scan(&s_link, spark_now_ms());            // the supervisor keeps off the radio
+    s_feed = FEED_NONE;
     UNLOCK();
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_err_t err = radio_ready();
     wifi_scan_config_t sc = { .show_hidden = true };
-    esp_err_t err = esp_wifi_scan_start(&sc, true);
+    if (err == ESP_OK) err = esp_wifi_scan_start(&sc, true);
     if (err == ESP_OK) {
         uint16_t n = 24;
         static wifi_ap_record_t recs[24];
@@ -436,6 +518,9 @@ esp_err_t net_scan_print(void)
     } else {
         printf("ERR scan %s\nSCAN-END\n", esp_err_to_name(err));
     }
-    restart_link();                                // back to BACKOFF, rejoining now
+    LOCK();
+    link_reset(&s_link, spark_now_ms());
+    UNLOCK();
+    xSemaphoreGive(s_radio);
     return err;
 }

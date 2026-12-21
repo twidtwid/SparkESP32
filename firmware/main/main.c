@@ -52,7 +52,12 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(settings_init());
-    ESP_ERROR_CHECK(board_init());
+    // A persistent rail fault must not turn into a panic/reboot loop.
+    esp_err_t err = board_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "board init failed: %s", esp_err_to_name(err));
+        return;
+    }
     ESP_ERROR_CHECK(display_start(saved_rotation()));
 
     char name[UI_TITLE_MAX + 1];

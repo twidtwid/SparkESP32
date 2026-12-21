@@ -138,6 +138,21 @@ int main(void)
     g_fake_us += 3000000;                                  // 2 s after it
     CHECK(spark_age_ms() == 3000, "age across wrap = %u", (unsigned)spark_age_ms());
 
+    const int64_t cycle_us = (INT64_C(1) << 32) * 1000;
+    accepts("stat 1 1 1 1 1 1 1 h");
+    int64_t fed_us = g_fake_us;
+    g_fake_us = fed_us + cycle_us + 1000000;
+    CHECK(spark_age_ms() == UINT32_MAX, "a cycle plus one second must stay stale");
+    g_fake_us = fed_us + 2 * cycle_us;
+    CHECK(spark_age_ms() == UINT32_MAX, "two full cycles must stay stale");
+    accepts("stat 2 2 2 2 2 2 2 h");
+    g_fake_us += 1000000;
+    CHECK(spark_age_ms() == 1000, "a replacement sample is fresh after multiple wraps");
+    spark_demo(50);
+    CHECK(spark_age_ms() == 0, "demo samples use the same clock");
+    g_fake_us += cycle_us;
+    CHECK(spark_age_ms() == UINT32_MAX, "an old demo sample stays stale");
+
     printf("%d/%d parser checks passed\n", total - failures, total);
     return failures != 0;
 }

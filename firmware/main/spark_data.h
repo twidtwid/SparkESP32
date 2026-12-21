@@ -45,13 +45,13 @@ typedef struct {
     uint8_t     cores[SPARK_MAX_CORES];
     char        host[SPARK_HOST_MAX + 1]; // "" if unknown
     spark_src_t source;
-    uint32_t    fed_ms;                   // uptime ms of the last sample
+    uint64_t    fed_ms;                   // full uptime ms of the last sample
 } spark_t;
 
 extern spark_t g_spark;   // written only under display_lock()
 
 uint32_t    spark_now_ms(void);                  // monotonic, wraps after ~49 days
-uint32_t    spark_age_ms(void);                  // UINT32_MAX if no sample yet
+uint32_t    spark_age_ms(void);                  // saturates at UINT32_MAX, also used if unfed
 int         spark_mem_pct(void);                 // 0-100, or SPARK_UNKNOWN
 const char *spark_src_name(spark_src_t src);
 

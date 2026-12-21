@@ -76,6 +76,8 @@ static void test_rotation(void)
         now = l.next_try_ms;
     }
     CHECK(link_problem(&l) == LINK_PROBLEM_BAD_PASSWORD, "15 -> wrong password");
+    link_joined(&l, now - 1);
+    CHECK(l.state == LINK_BACKOFF && l.fails == 3, "late IP cannot cancel rotation");
     CHECK(link_tick(&l, now) && l.cur == 1 && l.fails == 0, "after 3 fails, SSID 1");
     for (int i = 0; i < LINK_FAILS_TO_ROTATE; i++) {
         link_disconnected(&l, 202, now);
@@ -103,6 +105,13 @@ static void test_attempt_timeout(void)
     link_tick(&l, LINK_ATTEMPT_MS);
     CHECK(l.state == LINK_BACKOFF && l.fails == 1, "a silent join times out as a failure");
     CHECK(l.next_try_ms == LINK_ATTEMPT_MS + LINK_BACKOFF_MIN_MS, "and backs off from then");
+    link_joined(&l, LINK_ATTEMPT_MS + 1);
+    CHECK(l.state == LINK_BACKOFF && l.fails == 1, "late IP cannot undo a timeout");
+
+    link_t slow = fresh_link(1, 0);
+    link_tick(&slow, 0);
+    link_joined(&slow, LINK_ATTEMPT_MS);
+    CHECK(slow.state == LINK_BACKOFF && slow.fails == 1, "IP at deadline before next tick is late");
 
     link_t m = fresh_link(1, 0);
     link_tick(&m, 0);
@@ -120,12 +129,51 @@ static void test_events_outside_joining_are_ignored(void)
     CHECK(l.state == LINK_SCANNING && !link_tick(&l, 99999), "scanning: the supervisor keeps off");
     link_disconnected(&l, 8, 20);
     CHECK(l.state == LINK_SCANNING, "scanning ignores the disconnect it caused");
+    link_joined(&l, 21);
+    CHECK(l.state == LINK_SCANNING, "scanning ignores an old IP");
     link_reset(&l, 3000);
+    link_joined(&l, 3000);
     CHECK(l.state == LINK_BACKOFF && link_tick(&l, 3000), "scan done: rejoin at once");
 
-    link_t u = fresh_link(0, 0);
+    link_t u = fresh_link(1, 0);
+    link_tick(&u, 0);
+    u.nssids = 0;
+    link_reset(&u, 4);
     link_disconnected(&u, 8, 5);
     CHECK(u.state == LINK_UNCONFIGURED, "unconfigured ignores a disconnect");
+    link_joined(&u, 6);
+    CHECK(u.state == LINK_UNCONFIGURED, "clear rejects an old IP");
+
+    link_t up = fresh_link(1, 0);
+    link_tick(&up, 0);
+    link_joined(&up, 10);
+    link_joined(&up, 50000);
+    CHECK(up.state == LINK_CONNECTED && up.since_ms == 10, "IP renewal keeps the original join time");
+}
+
+static void test_poll_during_handoff(void)
+{
+    link_t l = fresh_link(1, 0);
+    link_tick(&l, 0);
+    link_joined(&l, 10);
+    uint32_t poll = l.generation;
+    CHECK(link_poll_current(&l, poll, UINT32_MAX), "no USB sample: start HTTP");
+    CHECK(!link_poll_current(&l, poll, 0), "USB arrived during HTTP: discard reply");
+    CHECK(!link_poll_current(&l, poll, 2999), "fresh USB still wins");
+    CHECK(link_poll_current(&l, poll, 3000), "Wi-Fi resumes at three seconds");
+    CHECK(!link_joined(&l, 5010) && link_poll_current(&l, poll, UINT32_MAX),
+          "same-address renewal keeps the poll and feed");
+    link_invalidate_polls(&l);       // URL edit or changed IP, without a new join
+    CHECK(!link_poll_current(&l, poll, UINT32_MAX) && l.since_ms == 10, "old endpoint");
+    poll = l.generation;
+    link_disconnected(&l, 200, 6010);
+    CHECK(!link_poll_current(&l, poll, UINT32_MAX), "link dropped during HTTP");
+    link_tick(&l, 6010);
+    link_joined(&l, 6020);
+    CHECK(!link_poll_current(&l, poll, UINT32_MAX), "rejoin to same SSID cannot revive old poll");
+    poll = l.generation;
+    link_scan(&l, 7000);
+    CHECK(!link_poll_current(&l, poll, UINT32_MAX), "scan discards the poll");
 }
 
 // The wedge this machine was made explicit for: a deadline left over from the
@@ -262,6 +310,7 @@ int main(void)
     test_rotation();
     test_attempt_timeout();
     test_events_outside_joining_are_ignored();
+    test_poll_during_handoff();
     test_drop_after_25_days_rejoins_at_once();
     test_backoff_across_the_clock_wrap();
     test_problem_mapping();

@@ -1,4 +1,5 @@
 #include "link.h"
+#include "spark_data.h"
 
 // 802.11 / ESP-IDF disconnect reasons (esp_wifi_types_generic.h), copied so this
 // file stays free of ESP-IDF and runs in the host tests.
@@ -12,6 +13,7 @@ static void enter(link_t *l, link_state_t s, uint32_t now)
 {
     l->state = s;
     l->since_ms = now;
+    link_invalidate_polls(l);
 }
 
 // BACKOFF's entry action: the retry time is always set here, relative to now.
@@ -57,11 +59,26 @@ bool link_tick(link_t *l, uint32_t now)
     }
 }
 
-void link_joined(link_t *l, uint32_t now)
+bool link_joined(link_t *l, uint32_t now)
 {
+    if (l->state != LINK_JOINING) return false;  // cancelled, or just renewing a lease
+    link_tick(l, now);                          // IP may have raced the timeout tick
+    if (l->state != LINK_JOINING) return false;
     enter(l, LINK_CONNECTED, now);
     l->fails = l->reason = 0;
     l->backoff_ms = LINK_BACKOFF_MIN_MS;
+    return true;
+}
+
+void link_invalidate_polls(link_t *l)
+{
+    l->generation++;
+}
+
+bool link_poll_current(const link_t *l, uint32_t generation, uint32_t usb_age_ms)
+{
+    return l->state == LINK_CONNECTED && l->generation == generation &&
+           usb_age_ms >= SPARK_USB_FRESH_MS;
 }
 
 void link_disconnected(link_t *l, int reason, uint32_t now)
