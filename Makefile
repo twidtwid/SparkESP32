@@ -1,6 +1,6 @@
 # SparkESP32 developer targets. Firmware targets need ESP-IDF v5.5.x exported
-# (. ~/esp/esp-idf/export.sh); `make check` needs only python3 (+ ruff/shellcheck
-# if installed).
+# (. ~/esp/esp-idf/export.sh); `make check` needs python3 and host C/C++
+# compilers (+ ruff/shellcheck if installed).
 VERSION := $(shell head -n1 VERSION)
 DIST    := dist
 PORT    ?=
@@ -60,6 +60,9 @@ dist:
 	cd $(DIST) && $(SHA) *.tar.gz *-merged.bin > SHA256SUMS
 	@ls -l $(DIST)
 
+C6_BOARD := firmware/boards/waveshare-esp32c6-amoled-2.16/board
+XPOWERS := firmware/components/xpowerslib
+
 check:
 	$(PY) -m py_compile agent/sparkesp32_agent.py tools/sparklink.py tools/provision.py tools/devctl.py \
 	   tools/check_boards.py tools/new_board.py
@@ -73,6 +76,10 @@ check:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ifirmware/main \
 	   tests/test_states.c firmware/main/link.c firmware/main/status.c -o tests/.build/test_states
 	tests/.build/test_states
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -DXPOWERS_CHIP_AXP2101 -Itests/stubs -I$(C6_BOARD) \
+	   -isystem $(XPOWERS) -isystem $(XPOWERS)/REG tests/test_pmic.cpp $(C6_BOARD)/pmic.cpp \
+	   $(XPOWERS)/XPowersLibInterface.cpp -o tests/.build/test_pmic
+	tests/.build/test_pmic
 	@grep -q '^__version__ = "$(VERSION)"$$' agent/sparkesp32_agent.py \
 	   || { echo "agent __version__ != VERSION ($(VERSION))"; exit 1; }
 	@if command -v ruff >/dev/null; then ruff check agent tools tests; \
