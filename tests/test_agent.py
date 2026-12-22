@@ -56,14 +56,14 @@ class FakeGpu:
 
 
 class SamplerTest(unittest.TestCase):
-    def make(self, gpu, times, mem=(46328, 130661)):
+    def make(self, gpu, times, mem=(46328, 130661), sparkline=None, sparkdash=None):
         seq = iter(times)
         orig = agent.read_cpu_times, agent.read_mem_mb
         agent.read_cpu_times = lambda: next(seq)
         agent.read_mem_mb = lambda: mem
         self.addCleanup(lambda: (setattr(agent, "read_cpu_times", orig[0]),
                                  setattr(agent, "read_mem_mb", orig[1])))
-        return agent.Sampler(gpu)
+        return agent.Sampler(gpu, sparkline, sparkdash)
 
     def test_line_is_protocol_v2(self):
         # aggregate + 3 cores: (idle, total) pairs, 1 s apart
@@ -168,6 +168,145 @@ class SamplerTest(unittest.TestCase):
         self.assertEqual(line, "stat 100 91 46328 130661 60 410 50 " + agent.short_hostname() + " 2405 -")
         self.assertEqual(sample["source"], "own")
         self.assertTrue(gpu.started)
+
+    def test_sparkline_failure_uses_sparkdash_vitals_fallback(self):
+        class Down:
+            def read(self):
+                return None
+
+            def health(self):
+                return {"url": "http://x:9750", "state": "error", "error": "HTTP 401"}
+
+        class Fallback:
+            def start(self):
+                pass
+
+            def latest_line(self):
+                return ("dash ok 421 12346 1 0 1 4 35 org/model", time.monotonic())
+
+            def read_vitals(self):
+                return dict(cpu=17, gpu=42, mem_used_mb=52429, mem_total_mb=130661, temp_c=57,
+                            power_dw=825, cores=[], gpu_mhz=None, gpu_events=None)
+
+            def health(self):
+                return {"url": "http://127.0.0.1:5555", "state": "ok", "error": None}
+
+        gpu = FakeGpu()
+        s = self.make(gpu, [[(0, 0), (0, 0)], [(0, 100), (50, 100)]],
+                      sparkline=Down(), sparkdash=Fallback())
+        s.tick()
+        line, _, sample = s.latest()
+        # Own per-core and clock readings survive when sparkDash has no cores/clock fields.
+        self.assertEqual(line, "stat 17 42 52429 130661 57 825 50 "
+                               + agent.short_hostname() + " 2405 -")
+        self.assertEqual(sample["source"], "sparkdash")
+        self.assertEqual(sample["sparkdash"]["state"], "ok")
+        self.assertEqual(s.latest_dash()[0], "dash ok 421 12346 1 0 1 4 35 org/model")
+        self.assertTrue(gpu.started)
+
+    def test_own_vitals_reused_when_sparkdash_is_only_for_llm(self):
+        class Dash:
+            def start(self):
+                pass
+
+            def latest_line(self):
+                return ("dash ok 421 12346 1 0 1 4 35 org/model", time.monotonic())
+
+            def read_vitals(self):
+                raise AssertionError("sparkDash vitals should not replace working own sampling")
+
+            def health(self):
+                return {"url": "http://127.0.0.1:5555", "state": "ok", "error": None}
+        s = self.make(FakeGpu(), [[(0, 0), (0, 0)], [(0, 100), (50, 100)]], sparkdash=Dash())
+        s.tick()
+        line, _, sample = s.latest()
+        self.assertEqual(sample["source"], "own")
+        self.assertTrue(line.startswith("stat 100 91 46328 130661 60 410 50 "))
+        self.assertEqual(s.latest_dash()[0], "dash ok 421 12346 1 0 1 4 35 org/model")
+
+    def test_own_gpu_failure_uses_sparkdash_vitals_fallback(self):
+        class Dash:
+            def start(self):
+                pass
+
+            def latest_line(self):
+                return (agent.DASH_OFF_LINE, time.monotonic())
+
+            def read_vitals(self):
+                return dict(cpu=17, gpu=42, mem_used_mb=52429, mem_total_mb=130661, temp_c=57,
+                            power_dw=825, cores=[], gpu_mhz=None, gpu_events=None)
+
+            def health(self):
+                return {"url": "http://127.0.0.1:5555", "state": "off", "error": None}
+        s = self.make(FakeGpu(agent.UNKNOWN_GPU), [[(0, 0), (0, 0)], [(0, 100), (50, 100)]],
+                      sparkdash=Dash())
+        s.tick()
+        line, _, sample = s.latest()
+        self.assertEqual(line, "stat 17 42 52429 130661 57 825 50 "
+                               + agent.short_hostname() + " - -")
+        self.assertEqual(sample["source"], "sparkdash")
+
+    def test_partial_sparkdash_fallback_keeps_valid_local_readings(self):
+        class Down:
+            def read(self):
+                return None
+
+            def health(self):
+                return {"url": "http://x:9750", "state": "error", "error": "HTTP 503"}
+
+        class Partial:
+            def start(self):
+                pass
+
+            def latest_line(self):
+                return ("dash err - - - - - - - -", time.monotonic())
+
+            def read_vitals(self):
+                return dict(cpu=None, gpu=42, mem_used_mb=None, mem_total_mb=None, temp_c=57,
+                            power_dw=None, cores=[], gpu_mhz=None, gpu_events=None)
+
+            def health(self):
+                return {"url": "http://127.0.0.1:5555", "state": "err",
+                        "error": "no usable LLM metrics"}
+
+        s = self.make(FakeGpu((99, 61, 410, 2405, 0)), [[(0, 0), (0, 0)], [(0, 100), (50, 100)]],
+                      sparkline=Down(), sparkdash=Partial())
+        s.tick()
+        line, _, sample = s.latest()
+        # Local CPU, RAM, cores, power and clock stay; only gpu/temp come from sparkDash.
+        self.assertEqual(line, "stat 100 42 46328 130661 57 410 50 "
+                               + agent.short_hostname() + " 2405 -")
+        self.assertEqual(sample["source"], "sparkdash")
+
+    def test_empty_sparkdash_fallback_never_blanks_working_local_vitals(self):
+        class Down:
+            def read(self):
+                return None
+
+            def health(self):
+                return {"url": "http://x:9750", "state": "error", "error": "HTTP 503"}
+
+        class Empty:
+            def start(self):
+                pass
+
+            def latest_line(self):
+                return ("dash err - - - - - - - -", time.monotonic())
+
+            def read_vitals(self):
+                return None
+
+            def health(self):
+                return {"url": "http://127.0.0.1:5555", "state": "err",
+                        "error": "no usable LLM metrics"}
+
+        s = self.make(FakeGpu((99, 61, 410, 2405, 0)), [[(0, 0), (0, 0)], [(0, 100), (50, 100)]],
+                      sparkline=Down(), sparkdash=Empty())
+        s.tick()
+        line, _, sample = s.latest()
+        self.assertEqual(line, "stat 100 99 46328 130661 61 410 50 "
+                               + agent.short_hostname() + " 2405 -")
+        self.assertEqual(sample["source"], "own")
 
     def test_pct_clamps_and_handles_no_progress(self):
         self.assertEqual(agent.pct((5, 10), (5, 10)), 0)
@@ -476,6 +615,7 @@ class AgentHandshakeTest(unittest.TestCase):
     def test_reads_the_boards_protocol(self):
         for fw, want in [(b"fw=sparkesp32 version=1.1.0 idf=v5.5.6 board=x", 1),      # before v2
                          (b"fw=sparkesp32 version=1.2.0 idf=v5.5.6 board=x proto=2", 2),
+                         (b"fw=sparkesp32 version=1.6.0 idf=v5.5.6 board=x proto=3", 3),
                          (b"fw=sparkesp32 version=9.0.0 idf=v5.5.6 board=x proto=7", agent.PROTO)]:
             with self.subTest(fw=fw):
                 self.assertEqual(agent.handshake(BootingBoard(deaf=0, fw=fw), timeout=1, every=0.05), want)
@@ -509,7 +649,7 @@ def streaming_to(board):
 class SerialLoopTest(unittest.TestCase):
     """The link states serial_loop publishes for /healthz, with stand-in ports and boards."""
 
-    def run_loop(self, open_port, done, timeout=4.0, bridge=False, display=None, found=None):
+    def run_loop(self, open_port, done, timeout=4.0, bridge=False, display=None, found=None, dash=None):
         """serial_loop until done(display state). The agent finds one port (a temporary file's
         path), or what found(display) returns; `display` is the id install.sh saved."""
         with tempfile.NamedTemporaryFile() as dev:     # a port path that exists, like a real node
@@ -517,8 +657,10 @@ class SerialLoopTest(unittest.TestCase):
             agent.candidate_ports, agent.serial.Serial, agent.HANDSHAKE_S = (
                 lambda display=None: found(display) if found else [(dev.name, bridge)]), open_port, 0.3
             line = "stat 1 2 3 4 5 6 7 h 2405 0"
-            sampler = types.SimpleNamespace(display={"state": "searching"},
-                                            latest=lambda: (line, time.monotonic(), {}))
+            sampler = types.SimpleNamespace(
+                display={"state": "searching"},
+                latest=lambda: (line, time.monotonic(), {}),
+                latest_dash=lambda: (dash, time.monotonic()) if dash else (None, 0.0))
             stop = threading.Event()
             loop = threading.Thread(target=agent.serial_loop, args=(sampler, None, stop, display),
                                     daemon=True)
@@ -545,6 +687,21 @@ class SerialLoopTest(unittest.TestCase):
         d, _ = self.run_loop(lambda *a, **k: board, streaming_to(board))
         self.assertEqual(d["proto"], 2)
         self.assertIn(b"stat 1 2 3 4 5 6 7 h 2405 0\n", board.sent)
+
+    def test_a_v3_display_gets_stat_and_dash_lines(self):
+        board = BootingBoard(deaf=0, fw=b"fw=sparkesp32 version=1.6.0 idf=v5.5.6 board=x proto=3")
+        dash = "dash ok 421 12346 1 0 1 4 35 org/model"
+        d, _ = self.run_loop(lambda *a, **k: board, streaming_to(board), dash=dash)
+        self.assertEqual(d["proto"], 3)
+        self.assertIn(b"stat 1 2 3 4 5 6 7 h 2405 0\n" + dash.encode() + b"\n", board.sent)
+        self.assertLess(len(dash) + 1, 256)
+
+    def test_a_v2_display_ignores_dash_data(self):
+        board = BootingBoard(deaf=0, fw=b"fw=sparkesp32 version=1.2.0 idf=v5.5.6 board=x proto=2")
+        dash = "dash ok 421 12346 1 0 1 4 35 org/model"
+        d, _ = self.run_loop(lambda *a, **k: board, streaming_to(board), dash=dash)
+        self.assertEqual(d["proto"], 2)
+        self.assertNotIn(b"dash ", board.sent)
 
     def test_a_silent_device_waits_for_a_replug(self):
         # found, not named: it may be any Espressif board or gadget, so it's asked once per plug-in
@@ -1052,6 +1209,795 @@ class SparklineSourceTest(unittest.TestCase):
         self.assertIsNone(src.read())               # no route, no Sparkline: we sample ourselves
         self.assertIn("unreachable", src.error)
         self.assertEqual(len(seen), 1)
+
+
+# ------------------------------------------------------------------ sparkDash
+
+
+def sparkdash_snapshot():
+    return {
+        "id": "spark-test",
+        "name": "spark-test",
+        "kind": "spark",
+        "platform": "linux",
+        "online": True,
+        "uptime": 12345,
+        "isLocal": True,
+        "metrics": {
+            "gpu": {
+                "usage": 42,
+                "temperature": 57,
+                "power": {"draw": 82.5, "limit": 120, "systemDraw": 100},
+                "vram": {"used": 1000, "total": 2000, "percentage": 50, "available": 1000},
+                "metricAvailability": {
+                    "temperature": True, "usage": True, "powerDraw": True,
+                    "powerLimit": True, "vramUsed": True, "vramTotal": True,
+                },
+            },
+            "cpu": {"usage": 17, "temperature": 48, "draw": 12, "tdp": 65},
+            "ram": {"used": 0, "total": 0, "percentage": 0},
+            "unifiedMemory": {
+                "total": 124608, "gpuUsed": 5000, "cpuUsed": 45000, "used": 50000,
+                "available": 74608, "percentage": 40, "oomRisk": "low",
+                "bandwidth": {"current": 100, "peak": 400},
+            },
+            "llm": [{
+                "port": 8888,
+                "available": True,
+                "measurementValid": True,
+                "backend": "vllm",
+                "modelId": "org/model",
+                "models": ["org/model"],
+                "slotsActive": 1,
+                "slotsTotal": 4,
+                "slots": {"total": 4, "running": 1, "waiting": 0,
+                          "prefilling": False, "decoding": True, "idle": False},
+                "generationTps": 42.14,
+                "prefillTps": 1234.56,
+                "requestsRunning": 1,
+                "requestsWaiting": 0,
+                "kvCacheUsage": 0.354,
+            }],
+            "residentModels": [],
+        },
+    }
+
+
+class StubServer:
+    """Minimal HTTP stand-in recording (path, Authorization) for every request."""
+
+    def __init__(self, respond):
+        stub = self
+        self.seen = []
+
+        class Handler(agent.BaseHTTPRequestHandler):
+            def do_GET(self):
+                stub.seen.append((self.path, self.headers.get("Authorization")))
+                status, body = respond(self.path, self.headers)
+                data = body if isinstance(body, bytes) else (
+                    body.encode() if isinstance(body, str) else json.dumps(body).encode())
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = agent.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class SparkDashSourceTest(unittest.TestCase):
+    TOKEN = "d" * 43
+
+    def serve(self, *, token_required=False, snapshot=None, metrics_status=200, raw_body=None,
+              auth_reply=None, sparks=None, delay=0.0):
+        snap = sparkdash_snapshot() if snapshot is None else snapshot
+        units = []
+
+        def respond(path, headers):
+            if delay:
+                time.sleep(delay)
+            auth = headers.get("Authorization")
+            expected = "Bearer " + self.TOKEN
+            if path == "/api/auth/status":
+                if auth_reply is not None:
+                    return 200, auth_reply
+                if token_required:
+                    return 200, {"tokenRequired": True, "authenticated": auth == expected}
+                return 200, {"tokenRequired": False, "authenticated": True}
+            if token_required and auth != expected:
+                return 401, {"error": "Authentication required"}
+            if path == "/api/sparks":
+                return 200, {"sparks": sparks if sparks is not None else [
+                    {"id": "other", "name": "other", "isLocal": False},
+                    {"id": "spark-test", "name": "spark-test", "isLocal": True},
+                ]}
+            if path.startswith("/api/sparks/") and path.endswith("/metrics"):
+                units.append(path[len("/api/sparks/"):-len("/metrics")])
+                if metrics_status != 200:
+                    return metrics_status, {"error": "boom"}
+                return 200, raw_body if raw_body is not None else snap
+            return 404, {"error": "not found"}
+
+        server = StubServer(respond)
+        server.units = units
+        self.addCleanup(server.close)
+        return server
+
+    def test_reads_local_unit_and_builds_dash_line_and_vitals(self):
+        srv = self.serve()
+        src = agent.SparkDashSource(srv.url)
+        line = src.poll()
+        self.assertEqual(line, "dash ok 421 12346 1 0 1 4 35 org/model")
+        self.assertEqual(len(line.split()), 10)
+        self.assertEqual(src.health(), {"url": srv.url, "state": "ok", "error": None})
+        self.assertEqual([p for p, _ in srv.seen], [
+            "/api/auth/status", "/api/sparks", "/api/sparks/spark-test/metrics"])
+        self.assertEqual(srv.units, ["spark-test"])
+        self.assertEqual(src.read_vitals(), {
+            "cpu": 17, "gpu": 42, "mem_used_mb": 52429, "mem_total_mb": 130661,
+            "temp_c": 57, "power_dw": 825, "cores": [], "gpu_mhz": None, "gpu_events": None,
+        })
+
+    def test_polls_two_seconds_and_reuses_the_cached_line(self):
+        srv = self.serve()
+        src = agent.SparkDashSource(srv.url)
+        src.poll()
+        self.assertEqual(src.poll(), "dash ok 421 12346 1 0 1 4 35 org/model")
+        self.assertEqual(len(srv.seen), 3)                 # not due again
+        src._next_poll_at = 0
+        src.poll()
+        self.assertEqual(len(srv.seen), 5)
+
+    def test_token_sent_to_local_sparkdash_and_never_in_health(self):
+        srv = self.serve(token_required=True)
+        src = agent.SparkDashSource(srv.url, self.TOKEN)
+        self.assertEqual(src.poll(), "dash ok 421 12346 1 0 1 4 35 org/model")
+        self.assertEqual(src.state, "ok")
+        self.assertEqual(srv.seen[0], ("/api/auth/status", "Bearer " + self.TOKEN))
+        self.assertTrue(all(auth == "Bearer " + self.TOKEN for _, auth in srv.seen))
+        self.assertNotIn(self.TOKEN, json.dumps(src.health()))
+
+    def test_token_only_allowed_for_true_loopback_targets(self):
+        for host in ("127.0.0.1", "127.0.0.2", "[::1]", "localhost"):
+            with self.subTest(host=host):
+                src = agent.SparkDashSource(f"http://{host}:5555", self.TOKEN)
+                self.assertTrue(agent.is_loopback_host(src.host))
+        for url in ("http://192.168.1.50:5555", "http://100.78.220.3:5555",
+                    "http://[fd7a:115c:a1e0::1]:5555", "http://spark-8275.tail40866c.ts.net:5555"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as cm:
+                    agent.SparkDashSource(url, self.TOKEN)
+                msg = str(cm.exception)
+                self.assertIn("loopback", msg)
+                self.assertNotIn(self.TOKEN, msg)
+                self.assertNotIn(url, msg)
+
+    def test_token_not_sent_when_peer_is_same_host_but_not_loopback(self):
+        for peer in ("192.168.1.50", "fd7a:115c:a1e0::1"):
+            with self.subTest(peer=peer):
+                requests = []
+
+                class FakeSock:
+                    def __init__(self, peer):
+                        self.peer = peer
+
+                    def getpeername(self):
+                        return (self.peer, 5555)
+
+                    def getsockname(self):
+                        return (self.peer, 40000)
+
+                    def settimeout(self, timeout):
+                        pass
+
+                class FakeConn:
+                    def __init__(self, host, port, timeout=None, peer=peer, seen=requests):
+                        self.sock = None
+                        self.peer = peer
+                        self.seen = seen
+
+                    def connect(self):
+                        self.sock = FakeSock(self.peer)
+
+                    def request(self, method, path, headers=None):
+                        self.seen.append((path, headers))
+
+                    def close(self):
+                        pass
+
+                    def getresponse(self):
+                        raise AssertionError("must not query after failing the loopback peer check")
+
+                orig = agent.http.client.HTTPConnection
+                self.addCleanup(setattr, agent.http.client, "HTTPConnection", orig)
+                agent.http.client.HTTPConnection = FakeConn
+                src = agent.SparkDashSource("http://127.0.0.1:5555", self.TOKEN)
+                self.assertEqual(src.sample_once(), agent.DASH_OFF_LINE)
+                self.assertEqual(requests, [])
+                self.assertEqual((src.state, src.error),
+                                 ("auth-required", "token requires a loopback peer"))
+                self.assertNotIn(self.TOKEN, json.dumps(src.health()))
+
+    def test_loopback_helpers(self):
+        for host in ("127.0.0.1", "127.1.2.3", "::1", "localhost"):
+            self.assertTrue(agent.is_loopback_host(host), host)
+        for host in ("192.168.1.50", "100.78.220.3", "fd7a:115c:a1e0::1",
+                     "localhost.localdomain", "", None):
+            self.assertFalse(agent.is_loopback_host(host), host)
+
+        class Sock:
+            def __init__(self, peer):
+                self.peer = peer
+
+            def getpeername(self):
+                return (self.peer, 5555)
+
+        for peer in ("127.0.0.1", "::1"):
+            self.assertTrue(agent.is_loopback_peer(Sock(peer)), peer)
+        for peer in ("192.168.1.50", "fd7a:115c:a1e0::1", "100.78.220.3"):
+            self.assertFalse(agent.is_loopback_peer(Sock(peer)), peer)
+
+    def test_malformed_token_never_echoed_in_logs_or_health(self):
+        for bad in (self.TOKEN + "\n", "bad\r\nX-Test: " + self.TOKEN, "bad token"):
+            with self.subTest(bad=repr(bad)):
+                agent.rl.last.pop("sparkdash", None)
+                with self.assertLogs("sparkesp32", "WARNING") as logs:
+                    src = agent.SparkDashSource("http://127.0.0.1:5555", bad)
+                    self.assertEqual(src.sample_once(), agent.DASH_OFF_LINE)
+                self.assertEqual(src.state, "auth-required")
+                self.assertIn("malformed", src.error)
+                blob = json.dumps(src.health()) + "\n".join(logs.output)
+                self.assertNotIn(self.TOKEN, blob)
+                self.assertNotIn("bad token", blob)
+                self.assertNotIn("Authorization", blob)
+                self.assertNotIn("Bearer", blob)
+
+    def test_malformed_in_place_token_never_sent_or_echoed(self):
+        srv = self.serve(token_required=True)
+        src = agent.SparkDashSource(srv.url, self.TOKEN)
+        src._token = self.TOKEN + "\n"
+        agent.rl.last.pop("sparkdash", None)
+        with self.assertLogs("sparkesp32", "WARNING") as logs:
+            self.assertEqual(src.sample_once(), agent.DASH_OFF_LINE)
+        self.assertEqual(srv.seen, [])
+        self.assertNotIn(self.TOKEN, json.dumps(src.health()) + "\n".join(logs.output))
+
+    def test_auth_required_without_token_backs_off_quietly(self):
+        srv = self.serve(token_required=True)
+        src = agent.SparkDashSource(srv.url)
+        self.assertEqual(src.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual(src.state, "auth-required")
+        self.assertIn("SPARKDASH_TOKEN", src.error)
+        self.assertEqual([p for p, _ in srv.seen], ["/api/auth/status"])
+        self.assertGreater(src._next_poll_at, time.monotonic() + 20)
+
+    def test_rejected_token_marks_auth_required_without_leaking(self):
+        srv = self.serve(token_required=True)
+        wrong = "wrong-secret-token"
+        src = agent.SparkDashSource(srv.url, wrong)
+        self.assertEqual(src.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual((src.state, src.error), ("auth-required", "token rejected"))
+        self.assertEqual([p for p, _ in srv.seen], ["/api/auth/status"])
+        self.assertNotIn(wrong, json.dumps(src.health()))
+
+    def test_unusable_llm_gives_err_and_keeps_polling_every_two_seconds(self):
+        snap = sparkdash_snapshot()
+        snap["metrics"]["llm"] = [{"available": False},
+                                  {"available": True, "measurementValid": False}]
+        srv = self.serve(snapshot=snap)
+        src = agent.SparkDashSource(srv.url)
+        self.assertEqual(src.poll(), "dash err - - - - - - - -")
+        self.assertEqual(src.state, "err")
+        self.assertIn("no usable LLM", src.error)
+        self.assertLess(src._next_poll_at - time.monotonic(), 5)
+        src._next_poll_at = 0
+        src.poll()
+        self.assertEqual(len(srv.seen), 5)
+
+    def test_chooses_the_active_llm_entry_and_sanitizes_the_model(self):
+        long_model = "org/very long model name with spaces " + "x" * 60
+        snap = sparkdash_snapshot()
+        snap["metrics"]["llm"] = [
+            {"available": True, "measurementValid": True, "modelId": "idle/model",
+             "generationTps": 0, "requestsRunning": 0, "slotsActive": 0, "slotsTotal": 4},
+            {"available": True, "measurementValid": True, "modelId": long_model,
+             "generationTps": 12.34, "prefillTps": None,
+             "slots": {"running": 2, "waiting": 1, "total": 4}, "kvCacheUsage": None},
+            {"available": False, "modelId": "down/model", "generationTps": 999},
+        ]
+        src = agent.SparkDashSource(self.serve(snapshot=snap).url)
+        line = src.poll()
+        parts = line.split()
+        self.assertEqual(len(parts), 10)
+        self.assertEqual(parts[:9], ["dash", "ok", "123", "-", "2", "1", "2", "4", "-"])
+        self.assertEqual(len(parts[9]), agent.DASH_MODEL_MAX)
+        self.assertTrue(parts[9].startswith("org/very_long_model_name_with_spaces_"))
+        self.assertEqual(agent.sanitize_dash_model("a b!c"), "a_b_c")
+        self.assertEqual(agent.sanitize_dash_model(""), "-")
+        self.assertLess(len(line) + 1, 256)
+
+    def test_down_500_malformed_and_timeout_fall_back_quietly(self):
+        # nothing listening: state off, quiet 30 s backoff, no repeated requests
+        dead = agent.SparkDashSource("http://127.0.0.1:9", timeout=0.2)
+        self.assertEqual(dead.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual(dead.state, "off")
+        self.assertGreater(dead._next_poll_at, time.monotonic() + 20)
+        calls = []
+        dead._request = lambda *a, **k: (calls.append(1), (_ for _ in ()).throw(
+            ConnectionRefusedError("refused")))[1]
+        dead.poll()
+        self.assertEqual(calls, [])                        # still in backoff
+
+        # HTTP 500: state error, quiet backoff
+        srv500 = self.serve(metrics_status=500)
+        src500 = agent.SparkDashSource(srv500.url)
+        self.assertEqual(src500.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual((src500.state, src500.error), ("error", "HTTP 500"))
+        seen = len(srv500.seen)
+        src500.poll()
+        self.assertEqual(len(srv500.seen), seen)          # no retry during backoff
+        self.assertGreater(src500._next_poll_at, time.monotonic() + 20)
+
+        # malformed JSON: state error, line off
+        srv_bad = self.serve(raw_body=b"not json")
+        src_bad = agent.SparkDashSource(srv_bad.url)
+        self.assertEqual(src_bad.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual(src_bad.state, "error")
+
+        # timeout: state off, line off, quick return
+        srv_slow = self.serve(delay=0.3)
+        src_slow = agent.SparkDashSource(srv_slow.url, timeout=0.05)
+        t0 = time.monotonic()
+        self.assertEqual(src_slow.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual(src_slow.state, "off")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_unit_selection_by_hostname_and_explicit_spark_id(self):
+        host = agent.short_hostname()
+        srv = self.serve(sparks=[{"id": "alpha", "name": "alpha", "isLocal": False},
+                                 {"id": host, "name": "my spark", "isLocal": False}])
+        src = agent.SparkDashSource(srv.url)
+        src.poll()
+        self.assertEqual(srv.units, [host])
+
+        srv2 = self.serve()
+        src2 = agent.SparkDashSource(srv2.url, spark_id="other")
+        src2.poll()
+        self.assertEqual(srv2.units, ["other"])
+        self.assertEqual([p for p, _ in srv2.seen], [
+            "/api/auth/status", "/api/sparks/other/metrics"])
+
+        srv3 = self.serve(sparks=[{"id": "a", "name": "a", "isLocal": False},
+                                  {"id": "b", "name": "b", "isLocal": False}])
+        src3 = agent.SparkDashSource(srv3.url)
+        self.assertEqual(src3.poll(), agent.DASH_OFF_LINE)
+        self.assertEqual(src3.state, "error")
+        self.assertIn("no matching Spark unit", src3.error)
+
+    def test_rejects_bad_urls_without_echoing_credentials(self):
+        for url in ("ftp://127.0.0.1:5555", "http://user:secret-pass@127.0.0.1:5555", "not-a-url",
+                    "http://127.0.0.1:5555?x=1", "http://127.0.0.1:5555#frag",
+                    "http://127.0.0.1:notaport", "http://127.0.0.1:5555\nX"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as cm:
+                    agent.SparkDashSource(url)
+                msg = str(cm.exception)
+                self.assertNotIn("secret-pass", msg)
+                self.assertNotIn("user", msg)
+                self.assertNotIn("notaport", msg)
+                self.assertNotIn("127.0.0.1", msg)
+
+    def test_rejects_unmatched_single_unit_and_offline_snapshot(self):
+        snap = sparkdash_snapshot()
+        snap["online"] = False
+        srv = self.serve(sparks=[{"id": "other", "name": "other", "isLocal": False}], snapshot=snap)
+        src = agent.SparkDashSource(srv.url)
+        self.assertEqual(src.sample_once(), agent.DASH_OFF_LINE)
+        self.assertEqual(src.state, "error")
+        self.assertIn("no matching Spark unit", src.error)
+        self.assertEqual([p for p, _ in srv.seen], ["/api/auth/status", "/api/sparks"])
+        self.assertIsNone(src.read_vitals())
+        self.assertEqual(src.latest_line()[0], agent.DASH_OFF_LINE)
+
+        srv2 = self.serve(snapshot=snap)
+        src2 = agent.SparkDashSource(srv2.url, spark_id="spark-test")
+        self.assertEqual(src2.sample_once(), agent.DASH_OFF_LINE)
+        self.assertEqual((src2.state, src2.error), ("off", "spark unit offline"))
+        self.assertIsNone(src2.read_vitals())
+
+        host = agent.short_hostname()
+        srv3 = self.serve(sparks=[{"id": host, "name": host, "isLocal": False}], snapshot=snap)
+        src3 = agent.SparkDashSource(srv3.url)
+        self.assertEqual(src3.sample_once(), agent.DASH_OFF_LINE)
+        self.assertEqual((src3.state, src3.error), ("off", "spark unit offline"))
+        self.assertIsNone(src3.read_vitals())
+
+    def test_background_worker_publishes_atomically_and_never_blocks(self):
+        release, entered = threading.Event(), threading.Event()
+        snap = sparkdash_snapshot()
+
+        def respond(path, headers):
+            if path == "/api/auth/status":
+                entered.set()
+                release.wait(3)
+                return 200, {"tokenRequired": False, "authenticated": True}
+            if path == "/api/sparks":
+                return 200, {"sparks": [{"id": "spark-test", "name": "spark-test", "isLocal": True}]}
+            if path == "/api/sparks/spark-test/metrics":
+                return 200, snap
+            return 404, {"error": "not found"}
+
+        srv = StubServer(respond)
+        self.addCleanup(srv.close)
+        self.addCleanup(release.set)
+        src = agent.SparkDashSource(srv.url, timeout=5.0)
+        self.addCleanup(src.close)
+        t0 = time.monotonic()
+        src.start()
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertTrue(entered.wait(1.0))                 # worker is blocked inside HTTP
+        t1 = time.monotonic()
+        self.assertEqual(src.latest_line(), (agent.DASH_OFF_LINE, 0.0))
+        self.assertEqual(src.snapshot().state, "off")
+        self.assertEqual(src.health()["state"], "off")
+        self.assertIsNone(src.read_vitals())
+        self.assertLess(time.monotonic() - t1, 0.2)        # readers never wait on the worker
+        release.set()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and src.state != "ok":
+            time.sleep(0.01)
+        self.assertEqual(src.state, "ok")
+        snap_after = src.snapshot()
+        self.assertEqual(snap_after.line, "dash ok 421 12346 1 0 1 4 35 org/model")
+        self.assertGreater(snap_after.at, 0)
+        self.assertIsInstance(snap_after, agent.SparkDashSnapshot)
+        self.assertEqual(src.latest_line(), (snap_after.line, snap_after.at))
+        # expired snapshots are never transmitted as fresh data or used as fallback
+        old = snap_after.at - agent.SPARKDASH_STALE_S - 1
+        src._snapshot = snap_after._replace(at=old, vitals_at=old)
+        self.assertEqual(src.latest_line(), (agent.DASH_OFF_LINE, old))
+        self.assertIsNone(src.read_vitals())
+
+    def test_poll_budget_bounds_total_request_time(self):
+        srv = self.serve(delay=0.2)
+        src = agent.SparkDashSource(srv.url, timeout=2.0, poll_budget=0.25)
+        t0 = time.monotonic()
+        self.assertEqual(src.sample_once(), agent.DASH_OFF_LINE)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertIn(src.state, ("off", "error"))
+
+    def test_vitals_conversion_from_mib_and_availability_flags(self):
+        snap = sparkdash_snapshot()
+        v = agent.parse_sparkdash_vitals(snap)
+        self.assertEqual(v["mem_total_mb"], 130661)       # 124608 MiB-like -> decimal MB
+        self.assertEqual(v["mem_used_mb"], 52429)
+        self.assertEqual((v["cpu"], v["gpu"], v["temp_c"], v["power_dw"]), (17, 42, 57, 825))
+        self.assertEqual(v["cores"], [])
+
+        snap["metrics"]["gpu"]["metricAvailability"].update(
+            usage=False, temperature=False, powerDraw=False)
+        v = agent.parse_sparkdash_vitals(snap)
+        self.assertEqual((v["gpu"], v["temp_c"], v["power_dw"]), (None, None, None))
+        self.assertEqual(v["cpu"], 17)
+
+        snap = sparkdash_snapshot()
+        del snap["metrics"]["unifiedMemory"]
+        snap["metrics"]["ram"] = {"used": 2048, "total": 8192, "percentage": 25}
+        v = agent.parse_sparkdash_vitals(snap)
+        self.assertEqual(v["mem_total_mb"], round(8192 * 1048576 / 1e6))
+        self.assertEqual(v["mem_used_mb"], round(2048 * 1048576 / 1e6))
+
+        snap = sparkdash_snapshot()
+        del snap["metrics"]["unifiedMemory"]["used"]
+        v = agent.parse_sparkdash_vitals(snap)
+        self.assertEqual(v["mem_used_mb"], round((124608 - 74608) * 1048576 / 1e6))
+
+        snap["metrics"]["llm"] = []
+        self.assertEqual(agent.parse_sparkdash_llm(snap)["state"], "err")
+        with self.assertRaises(ValueError):
+            agent.parse_sparkdash_llm({"metrics": {}})
+        with self.assertRaises(ValueError):
+            agent.parse_sparkdash_llm({})
+        self.assertIsNone(agent.parse_sparkdash_vitals({"metrics": {"llm": []}}))
+        self.assertIsNone(agent.parse_sparkdash_vitals({"metrics": {}}))
+
+    def test_stale_vitals_are_not_offered_as_fallback(self):
+        src = agent.SparkDashSource(self.serve().url)
+        src.poll()
+        self.assertIsNotNone(src.read_vitals())
+        snap = src.snapshot()
+        src._snapshot = snap._replace(vitals_at=time.monotonic() - agent.SPARKDASH_STALE_S - 1)
+        self.assertIsNone(src.read_vitals())
+
+
+class SparkDashHttpTest(unittest.TestCase):
+    TOKEN = "h" * 43
+    STAT_V2 = "stat 7 33 99646 130661 36 107 1,2,3 " + agent.short_hostname() + " 2405 -"
+
+    class UpSparkline:
+        def read(self):
+            return dict(cpu=7, gpu=33, mem_used_mb=99646, mem_total_mb=130661, temp_c=36,
+                        power_dw=107, gpu_mhz=2405, gpu_events=0, cores=[1, 2, 3])
+
+        def health(self):
+            return {"url": "http://x:9750", "state": "ok", "error": None}
+
+    class DownSparkline:
+        def read(self):
+            return None
+
+        def health(self):
+            return {"url": "http://x:9750", "state": "error", "error": "HTTP 503"}
+
+    def serve_sparkdash(self, *, token_required=False, snapshot=None, metrics_status=200,
+                        raw_body=None, delay=0.0):
+        snap = sparkdash_snapshot() if snapshot is None else snapshot
+
+        def respond(path, headers):
+            auth = headers.get("Authorization")
+            expected = "Bearer " + self.TOKEN
+            if path == "/api/auth/status":
+                if token_required:
+                    return 200, {"tokenRequired": True, "authenticated": auth == expected}
+                return 200, {"tokenRequired": False, "authenticated": True}
+            if token_required and auth != expected:
+                return 401, {"error": "Authentication required"}
+            if path == "/api/sparks":
+                return 200, {"sparks": [{"id": "spark-test", "name": "spark-test", "isLocal": True}]}
+            if path == "/api/sparks/spark-test/metrics":
+                if delay:
+                    time.sleep(delay)
+                if metrics_status != 200:
+                    return metrics_status, {"error": "boom"}
+                return 200, raw_body if raw_body is not None else snap
+            return 404, {"error": "not found"}
+
+        server = StubServer(respond)
+        self.addCleanup(server.close)
+        return server
+
+    def make_sampler(self, sparkdash, sparkline=None):
+        orig_times, orig_mem = agent.read_cpu_times, agent.read_mem_mb
+        self.addCleanup(setattr, agent, "read_cpu_times", orig_times)
+        self.addCleanup(setattr, agent, "read_mem_mb", orig_mem)
+        agent.read_cpu_times = lambda: [(0, 0), (50, 100)]
+        agent.read_mem_mb = lambda: (46328, 130661)
+        return agent.Sampler(FakeGpu(), sparkline, sparkdash)
+
+    def start_agent(self, sampler):
+        httpd = agent.Server(("127.0.0.1", 0), agent.make_handler(sampler))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def get(self, base, path):
+        try:
+            with urllib.request.urlopen(base + path, timeout=3) as r:
+                return r.status, r.read().decode(), r.headers
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode(), e.headers
+
+    def test_v3_emits_dash_and_v2_v1_are_unchanged(self):
+        srv = self.serve_sparkdash()
+        src = agent.SparkDashSource(srv.url)
+        self.addCleanup(src.stop)
+        src.sample_once()                    # deterministic: seed snapshot before the worker
+        sampler = self.make_sampler(src, self.UpSparkline())
+        sampler.tick()
+        httpd, base = self.start_agent(sampler)
+
+        code, body_v2, _ = self.get(base, "/stat?v=2")
+        self.assertEqual((code, body_v2), (200, self.STAT_V2 + "\n"))
+        code, body_v1, _ = self.get(base, "/stat")
+        self.assertEqual((code, body_v1), (200, " ".join(self.STAT_V2.split()[:9]) + "\n"))
+        code, body_v3, headers = self.get(base, "/stat?v=3")
+        self.assertEqual(code, 200)
+        lines = body_v3.splitlines()
+        self.assertEqual(lines, [self.STAT_V2, "dash ok 421 12346 1 0 1 4 35 org/model"])
+        self.assertEqual(headers["Content-Length"], str(len(body_v3.encode())))
+
+        here = json.loads(self.get(base, "/healthz")[1])
+        self.assertEqual(here["source"], "sparkline")
+        self.assertEqual(here["sparkdash"], {"url": srv.url, "state": "ok", "error": None})
+
+        class FromTheLan(httpd.RequestHandlerClass):
+            def setup(self):
+                super().setup()
+                self.client_address = ("192.168.1.77", 50000)
+        httpd.RequestHandlerClass = FromTheLan
+        there = json.loads(self.get(base, "/healthz")[1])
+        self.assertEqual(there["sparkdash"], {"state": "ok"})
+        self.assertNotIn(srv.url, self.get(base, "/healthz")[1])
+
+    def test_token_is_not_in_stat_or_healthz_local_and_remote(self):
+        srv = self.serve_sparkdash(token_required=True)
+        src = agent.SparkDashSource(srv.url, self.TOKEN)
+        self.addCleanup(src.stop)
+        src.sample_once()
+        sampler = self.make_sampler(src, self.UpSparkline())
+        sampler.tick()
+        httpd, base = self.start_agent(sampler)
+        for path in ("/stat?v=2", "/stat?v=3", "/healthz"):
+            code, body, _ = self.get(base, path)
+            self.assertEqual(code, 200)
+            self.assertNotIn(self.TOKEN, body)
+        here = json.loads(self.get(base, "/healthz")[1])
+        self.assertEqual(here["sparkdash"]["state"], "ok")
+        self.assertEqual(here["sparkdash"]["url"], srv.url)
+
+        class FromTheLan(httpd.RequestHandlerClass):
+            def setup(self):
+                super().setup()
+                self.client_address = ("192.168.1.77", 50000)
+        httpd.RequestHandlerClass = FromTheLan
+        code, body, _ = self.get(base, "/healthz")
+        there = json.loads(body)
+        self.assertEqual(there["sparkdash"], {"state": "ok"})
+        self.assertNotIn(self.TOKEN, body)
+        self.assertNotIn(srv.url, body)
+
+    def test_sparkdash_down_auth_500_timeout_keep_stat_and_online(self):
+        scenarios = []
+
+        def add(name, state, setup):
+            scenarios.append((name, state, setup))
+
+        add("down", "off", lambda: agent.SparkDashSource("http://127.0.0.1:9", timeout=0.2))
+        add("auth", "auth-required", lambda: agent.SparkDashSource(
+            self.serve_sparkdash(token_required=True).url))
+        add("http500", "error", lambda: agent.SparkDashSource(
+            self.serve_sparkdash(metrics_status=500).url))
+        add("timeout", "off", lambda: agent.SparkDashSource(
+            self.serve_sparkdash(delay=0.3).url, timeout=0.05))
+
+        for name, state, make in scenarios:
+            with self.subTest(name=name):
+                src = make()
+                self.addCleanup(src.stop)
+                src.sample_once()
+                sampler = self.make_sampler(src, self.UpSparkline())
+                sampler.tick()
+                _, base = self.start_agent(sampler)
+                code_v2, body_v2, _ = self.get(base, "/stat?v=2")
+                self.assertEqual((code_v2, body_v2), (200, self.STAT_V2 + "\n"))
+                code_v3, body_v3, _ = self.get(base, "/stat?v=3")
+                self.assertEqual(code_v3, 200)
+                self.assertEqual(body_v3.splitlines(), [self.STAT_V2, agent.DASH_OFF_LINE])
+                health = json.loads(self.get(base, "/healthz")[1])
+                self.assertEqual(health["source"], "sparkline")
+                self.assertEqual(health["sparkdash"]["state"], state)
+                self.assertEqual(health["display"], sampler.display)
+
+    def test_v3_without_sparkdash_source_is_stat_only(self):
+        sampler = self.make_sampler(None, self.UpSparkline())
+        sampler.tick()
+        _, base = self.start_agent(sampler)
+        code, body, _ = self.get(base, "/stat?v=3")
+        self.assertEqual((code, body), (200, self.STAT_V2 + "\n"))
+
+    def test_sparkline_failure_uses_sparkdash_vitals_over_http(self):
+        srv = self.serve_sparkdash()
+        src = agent.SparkDashSource(srv.url)
+        self.addCleanup(src.stop)
+        src.sample_once()
+        sampler = self.make_sampler(src, self.DownSparkline())
+        sampler.tick()
+        _, base = self.start_agent(sampler)
+        code, body_v2, _ = self.get(base, "/stat?v=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(body_v2.strip(), "stat 17 42 52429 130661 57 825 0 "
+                                         + agent.short_hostname() + " 2405 -")
+        code, body_v3, _ = self.get(base, "/stat?v=3")
+        self.assertEqual(code, 200)
+        self.assertEqual(body_v3.splitlines()[1], "dash ok 421 12346 1 0 1 4 35 org/model")
+        health = json.loads(self.get(base, "/healthz")[1])
+        self.assertEqual(health["source"], "sparkdash")
+        self.assertEqual(health["sparkdash"]["state"], "ok")
+
+    def test_hanging_sparkdash_never_stalls_stat_http_or_serial_updates(self):
+        release, entered = threading.Event(), threading.Event()
+        snap = sparkdash_snapshot()
+
+        def respond(path, headers):
+            if path == "/api/auth/status":
+                entered.set()
+                release.wait(3)
+                return 200, {"tokenRequired": False, "authenticated": True}
+            if path == "/api/sparks":
+                return 200, {"sparks": [{"id": "spark-test", "name": "spark-test", "isLocal": True}]}
+            if path == "/api/sparks/spark-test/metrics":
+                return 200, snap
+            return 404, {"error": "not found"}
+
+        srv = StubServer(respond)
+        self.addCleanup(srv.close)
+        self.addCleanup(release.set)
+        src = agent.SparkDashSource(srv.url, timeout=5.0)
+        self.addCleanup(src.stop)
+        sampler = self.make_sampler(src, self.UpSparkline())   # starts the background worker
+        self.assertTrue(entered.wait(1.0))                     # worker is hanging in HTTP now
+        self.assertNotEqual(src.state, "ok")
+
+        t0 = time.monotonic()
+        sampler.tick()                                         # must not wait for the worker
+        self.assertLess(time.monotonic() - t0, 0.2)
+        _, base = self.start_agent(sampler)
+        code, body, _ = self.get(base, "/stat?v=2")
+        self.assertEqual((code, body), (200, self.STAT_V2 + "\n"))
+        code, body3, _ = self.get(base, "/stat?v=3")
+        self.assertEqual(code, 200)
+        self.assertEqual(body3.splitlines(), [self.STAT_V2, agent.DASH_OFF_LINE])
+
+        # Ongoing ticks and HTTP requests stay fast and never go 503 while the worker hangs.
+        for _ in range(5):
+            time.sleep(0.02)
+            t1 = time.monotonic()
+            sampler.tick()
+            self.assertLess(time.monotonic() - t1, 0.2)
+            code_v2, body_v2, _ = self.get(base, "/stat?v=2")
+            self.assertEqual((code_v2, body_v2), (200, self.STAT_V2 + "\n"))
+            code_v3, body_v3, _ = self.get(base, "/stat?v=3")
+            self.assertEqual(code_v3, 200)
+            self.assertEqual(body_v3.splitlines(), [self.STAT_V2, agent.DASH_OFF_LINE])
+
+        # USB/serial updates keep flowing too while the sparkDash worker is blocked.
+        board = BootingBoard(deaf=0, fw=b"fw=sparkesp32 version=1.6.0 idf=v5.5.6 board=x proto=3")
+        with tempfile.NamedTemporaryFile() as dev:
+            saved = agent.candidate_ports, agent.serial.Serial, agent.HANDSHAKE_S
+            agent.candidate_ports = lambda display=None: [(dev.name, False)]
+            agent.serial.Serial = lambda *a, **k: board
+            agent.HANDSHAKE_S = 0.3
+            stop = threading.Event()
+            loop = threading.Thread(target=agent.serial_loop, args=(sampler, None, stop), daemon=True)
+            loop.start()
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and b"stat " not in board.sent:
+                    time.sleep(0.01)
+                self.assertIn(self.STAT_V2.encode() + b"\n", board.sent)
+                time.sleep(0.02)
+                sampler.tick()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and board.sent.count(b"stat ") < 2:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(board.sent.count(b"stat "), 2)
+                self.assertIn(agent.DASH_OFF_LINE.encode() + b"\n", board.sent)
+                self.assertFalse(release.is_set())             # still hanging throughout
+            finally:
+                stop.set()
+                loop.join(2)
+                agent.candidate_ports, agent.serial.Serial, agent.HANDSHAKE_S = saved
+
+    def test_sparkline_failure_with_empty_sparkdash_metrics_keeps_local_vitals_over_http(self):
+        srv = self.serve_sparkdash(snapshot={"id": "spark-test", "online": True,
+                                             "metrics": {"llm": []}})
+        src = agent.SparkDashSource(srv.url)
+        self.addCleanup(src.stop)
+        src.sample_once()
+        sampler = self.make_sampler(src, self.DownSparkline())
+        sampler.tick()
+        line, _, sample = sampler.latest()
+        self.assertEqual(sample["source"], "own")
+        self.assertNotIn(" - - - - - ", line)
+        self.assertEqual(line, "stat 0 91 46328 130661 60 410 0 "
+                               + agent.short_hostname() + " 2405 -")
+        _, base = self.start_agent(sampler)
+        code, body, _ = self.get(base, "/stat?v=2")
+        self.assertEqual((code, body), (200, line + "\n"))
+        health = json.loads(self.get(base, "/healthz")[1])
+        self.assertEqual(health["source"], "own")
+        self.assertEqual(health["sparkdash"]["state"], "err")
 
 
 if __name__ == "__main__":

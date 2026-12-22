@@ -160,6 +160,10 @@ On a Spark that runs [Sparkline](https://github.com/sfxnz/sparkline), the instal
 the agent to read Sparkline's samples. `/healthz` shows which source is live:
 
 - `"source": "sparkline"`: the numbers come from Sparkline's agent.
+- `"source": "sparkdash"`: Sparkline didn't answer, so the agent briefly used the fresh
+  snapshot from a running local sparkDash (its MiB-like memory values are converted to
+  decimal MB; per-core data is `-` because sparkDash does not publish it). Sparkline is
+  retried every 30 s.
 - `"source": "own"` with `"sparkline": {"state": "error", "error": ...}`: Sparkline
   didn't answer, so the agent samples by itself and asks Sparkline again every 30 s.
   `token rejected` means Sparkline's agent token changed: re-run `sudo ./install.sh`.
@@ -168,6 +172,56 @@ the agent to read Sparkline's samples. `/healthz` shows which source is live:
   machine, so the agent didn't send it the token: re-run `sudo ./install.sh`.
 
 To sample on the Spark without Sparkline, run `sudo ./install.sh --no-sparkline`.
+
+## The sparkDash model strip
+
+On the reference C6 AMOLED (480×480), a slim strip at the bottom shows the active model
+from [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (for example
+`org/model   42.1 tok/s | 1/4 | KV 35%`). It is only shown while all of these are true:
+
+- the `stat` feed is ONLINE (the rings are live), and
+- the agent has a fresh `dash ok` line (protocol v3) from sparkDash, not older than 10 s.
+
+It hides itself immediately when sparkDash is not running, has no usable LLM endpoint
+(`dash err`), requires a token the agent doesn't have, or returns an HTTP/parse error
+(`dash off`). The stat rings, heatmap, tiles, ONLINE/OFFLINE and other boards are
+unaffected. On the Spark, check:
+
+```bash
+curl -sS http://127.0.0.1:8787/healthz | python3 -m json.tool
+```
+
+- `"sparkdash": {"url": "http://127.0.0.1:5555", "state": "ok", "error": null}`: the
+  agent is reading sparkDash and has usable LLM metrics.
+- `"state": "off"`: sparkDash is not listening on `127.0.0.1:5555` (or the agent was
+  started with `--no-sparkdash` / `SPARKDASH_DISABLE=1`). The agent checks again quietly
+  every 30 s. It expects sparkDash's default loopback listener; no port needs to be opened
+  to the LAN.
+- `"state": "auth-required"`: sparkDash has `SPARKDASH_TOKEN` set and the agent has no
+  matching token (or it was rejected). Create a root-only file (mode 0600):
+
+  ```bash
+  sudo install -m 600 /dev/null /etc/sparkesp32/sparkdash.env
+  sudoedit /etc/sparkesp32/sparkdash.env      # add: SPARKDASH_TOKEN=<same token as sparkDash>
+  sudo systemctl restart sparkesp32
+  ```
+
+  The token is sent only to true loopback targets (`127.0.0.1`, `::1` or `localhost`)
+  and never appears in logs, `/healthz` (local or remote), `stat` or on the display.
+  A token with a non-loopback `SPARKDASH_URL` (LAN/Tailscale IP) is refused.
+  `SPARKDASH_URL` and `SPARKDASH_SPARK_ID` can go in the same file if sparkDash uses
+  another port or the unit must be picked explicitly (otherwise the agent picks the
+  `isLocal` unit or one matching the hostname).
+- `"state": "err"`: sparkDash is running but none of its configured LLM endpoints has
+  valid metrics (`available: false` or `measurementValid: false`), so the strip stays
+  hidden instead of showing fake zeros.
+- `"state": "error"`: a non-200 HTTP reply or an unrecognized snapshot; the local
+  `error` says what happened. Remote `/healthz` requests see only the state, never the
+  URL or error text.
+
+`dash off - - - - - - - -` in `devctl.py status` / `/stat?v=3` means the same thing
+without touching the vitals. `python3 tools/devctl.py demoshot /tmp/s.png 70` shows the
+strip with synthetic demo values (`spark_dash_demo`).
 
 ## A model won't load, but the panel shows free memory
 

@@ -14,6 +14,7 @@
 #include "board.h"
 #include "net.h"
 #include "spark_data.h"
+#include "spark_dash.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -44,6 +45,7 @@ typedef struct {
     int cores_ring_r, cores_ring_w;         // a round color screen: the heatmap is a ring of
                                             // segments around the center, this far out and
                                             // this thick, instead of a row (0: a row)
+    int dash_x, dash_y, dash_w, dash_h;     // optional sparkDash LLM strip (dash_h == 0: none)
 } layout_t;
 
 #if BOARD_UI_W == 480 && BOARD_UI_H == 480        // the C6 AMOLED: square, roomy
@@ -55,9 +57,10 @@ static const layout_t LAYOUTS[] = {{
     .ring_val_dy = -6, .ring_sub_dy = 16, .ring_title_dy = 23, .ring_val_font = &lv_font_montserrat_28,
     .ring_sub_font = &lv_font_montserrat_14, .gpu_mhz_fmt = "%d MHz",
     .cores_y = 250, .cells_y = 276, .cells_h = 30, .cells_gap = 3,
-    .tile_x = {16, 248}, .tile_y = {322, 322}, .tile_w = 216, .tile_h = 142,
+    .tile_x = {16, 248}, .tile_y = {322, 322}, .tile_w = 216, .tile_h = 108,
     .tile_radius = 14, .tile_pad = 16, .tile_label_y = 14, .tile_value_y = -12,
     .tile_label_font = &lv_font_montserrat_16, .tile_value_font = &lv_font_montserrat_48,
+    .dash_x = 16, .dash_y = 438, .dash_w = 448, .dash_h = 34,
 }};
 #elif BOARD_UI_W == 400 && BOARD_UI_H == 300      // 4.2" landscape (the S3 RLCD)
 static const layout_t LAYOUTS[] = {{
@@ -182,6 +185,8 @@ static lv_obj_t *s_fills[SPARK_MAX_CORES];  // mono heatmap: each cell fills fro
 #endif
 static int       s_ncells;
 static lv_obj_t *s_temp_val, *s_pow_val;
+static lv_obj_t *s_dash, *s_dash_dot, *s_dash_model, *s_dash_detail;
+static bool       s_dash_shown;
 static const char *s_shown_label, *s_shown_reason;   // the header at the last redraw
 static uint32_t    s_shown_ms;
 
@@ -410,6 +415,43 @@ void ui_init(const char *name)
 
     s_temp_val = make_tile(0, "DEVICE TEMP");
     s_pow_val = make_tile(1, "DEVICE POWER");
+
+    // Optional sparkDash model/inference strip, only on layouts that reserve room
+    // (dash_h == 0 everywhere else). Hidden until a fresh `dash ok` line arrives.
+    s_dash = s_dash_dot = s_dash_model = s_dash_detail = NULL;
+    s_dash_shown = false;
+    if (L->dash_h > 0 && L->dash_w > 0) {
+        s_dash = lv_obj_create(s_scr);
+        lv_obj_remove_style_all(s_dash);
+        lv_obj_set_pos(s_dash, L->dash_x, L->dash_y);
+        lv_obj_set_size(s_dash, L->dash_w, L->dash_h);
+        lv_obj_set_style_bg_color(s_dash, C_CARD, 0);
+        lv_obj_set_style_bg_opa(s_dash, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_dash, 10, 0);
+#if BOARD_DISPLAY_MONO
+        lv_obj_set_style_border_width(s_dash, 2, 0);   // white on white: the outline is the card
+        lv_obj_set_style_border_color(s_dash, C_TRACK, 0);
+#endif
+        lv_obj_set_scrollable(s_dash, false);
+
+        s_dash_dot = lv_obj_create(s_dash);
+        lv_obj_remove_style_all(s_dash_dot);
+        lv_obj_set_size(s_dash_dot, 6, 6);
+        lv_obj_set_style_radius(s_dash_dot, 3, 0);
+        lv_obj_set_style_bg_color(s_dash_dot, C_GREEN, 0);
+        lv_obj_set_style_bg_opa(s_dash_dot, LV_OPA_COVER, 0);
+        lv_obj_align(s_dash_dot, LV_ALIGN_LEFT_MID, L->tile_pad, 0);
+
+        s_dash_model = mklabel(s_dash, L->tile_label_font, C_WHITE, "");
+        lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_width(s_dash_model, L->dash_w - 2 * L->tile_pad - 12 - 196);
+        lv_obj_align(s_dash_model, LV_ALIGN_LEFT_MID, L->tile_pad + 12, 0);
+
+        s_dash_detail = mklabel(s_dash, L->ring_sub_font, C_DIM, "");
+        lv_obj_align(s_dash_detail, LV_ALIGN_RIGHT_MID, -L->tile_pad, 0);
+
+        lv_obj_set_hidden(s_dash, true);
+    }
 }
 
 // one row across the width, inside the page margins
@@ -485,10 +527,12 @@ static void update(bool now)
     status_t st = ui_status();                     // the header's state + reason (status.c)
     bool fresh = st.screen == SCREEN_ONLINE;
     bool stuck = fresh && g_spark.gpu_stuck == 1;  // stale data says nothing about now
+    bool show_dash = fresh && g_dash.valid && g_dash.state == DASH_OK &&
+                     spark_dash_age_ms() < SPARK_DASH_STALE_MS && s_dash != NULL;
     const char *reason = stuck ? "CLOCK STUCK" : st.reason;
     uint32_t t = spark_now_ms();
     if (!now && !status_redraw_due(s_shown_label, s_shown_reason, st.label, reason, t - s_shown_ms,
-                                   BOARD_UI_MIN_REFRESH_MS))
+                                   BOARD_UI_MIN_REFRESH_MS) && show_dash == s_dash_shown)
         return;
     s_shown_label = st.label;
     s_shown_reason = reason;
@@ -554,6 +598,33 @@ static void update(bool now)
         lv_label_set_text(s_pow_val, buf);
     } else {
         lv_label_set_text(s_pow_val, "--");
+    }
+
+    if (s_dash) {
+        lv_obj_set_hidden(s_dash, !show_dash);
+        if (show_dash) {
+            char detail[72], dec[16], slots[24], kv[16];
+            if (g_dash.decode_x10 != SPARK_UNKNOWN)
+                snprintf(dec, sizeof(dec), "%ld.%ld", (long)(g_dash.decode_x10 / 10),
+                         (long)(g_dash.decode_x10 % 10));
+            else
+                strlcpy(dec, "--", sizeof(dec));
+            if (g_dash.slots_active != SPARK_UNKNOWN && g_dash.slots_total != SPARK_UNKNOWN)
+                snprintf(slots, sizeof(slots), "%ld/%ld", (long)g_dash.slots_active,
+                         (long)g_dash.slots_total);
+            else if (g_dash.slots_total != SPARK_UNKNOWN)
+                snprintf(slots, sizeof(slots), "-/%ld", (long)g_dash.slots_total);
+            else
+                strlcpy(slots, "-/-", sizeof(slots));
+            if (g_dash.kv_pct != SPARK_UNKNOWN)
+                snprintf(kv, sizeof(kv), "%ld%%", (long)g_dash.kv_pct);
+            else
+                strlcpy(kv, "--", sizeof(kv));
+            snprintf(detail, sizeof(detail), "%s tok/s | %s | KV %s", dec, slots, kv);
+            lv_label_set_text(s_dash_model, g_dash.model[0] ? g_dash.model : "-");
+            lv_label_set_text(s_dash_detail, detail);
+        }
+        s_dash_shown = show_dash;
     }
 }
 

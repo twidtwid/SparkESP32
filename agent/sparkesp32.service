@@ -14,13 +14,16 @@ DynamicUser=yes
 SupplementaryGroups=dialout
 # written by install.sh only when a Sparkline agent runs here: its URL and token
 EnvironmentFile=-/etc/sparkesp32/sparkline.env
+# optional sparkDash settings, e.g. SPARKDASH_TOKEN for a token-protected local sparkDash
+# (root-only file; sparkDash is auto-detected at http://127.0.0.1:5555 without it)
+EnvironmentFile=-/etc/sparkesp32/sparkdash.env
 # written by install.sh --only-this-display: the one USB device the agent opens
 EnvironmentFile=-/etc/sparkesp32/display.env
 ExecStart=/opt/sparkesp32/venv/bin/python -I /opt/sparkesp32/sparkesp32_agent.py
 Restart=always
 RestartSec=3
 
-# The agent only reads /proc, runs nvidia-smi (or asks Sparkline), opens one tty and one socket.
+# The agent only reads /proc, runs nvidia-smi (or asks Sparkline / a local sparkDash), opens one tty and one socket.
 # So: nothing to write to, no home directories, no privileges to gain or to keep, only the
 # system calls an ordinary service makes, and only IP, Unix and netlink sockets (the last two
 # for nvidia-smi and the C library). Check it with `systemd-analyze security sparkesp32`.

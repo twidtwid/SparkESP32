@@ -14,14 +14,14 @@ spark_t g_spark = {
     .gpu_mhz = SPARK_UNKNOWN, .gpu_stuck = SPARK_UNKNOWN,
 };
 
-static uint64_t uptime_ms(void) { return esp_timer_get_time() / 1000; }
+uint64_t spark_uptime_ms(void) { return esp_timer_get_time() / 1000; }
 
-uint32_t spark_now_ms(void) { return (uint32_t)uptime_ms(); }
+uint32_t spark_now_ms(void) { return (uint32_t)spark_uptime_ms(); }
 
 uint32_t spark_age_ms(void)
 {
     if (!g_spark.valid) return UINT32_MAX;
-    uint64_t age = uptime_ms() - g_spark.fed_ms;
+    uint64_t age = spark_uptime_ms() - g_spark.fed_ms;
     return age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
 }
 
@@ -104,7 +104,7 @@ int spark_apply_args(int argc, char **argv, spark_src_t src, const char **why)
     }
 
     s.source = src;
-    s.fed_ms = uptime_ms();
+    s.fed_ms = spark_uptime_ms();
     s.valid = true;
     g_spark = s;
     return 0;
@@ -118,7 +118,7 @@ void spark_demo(int load)
         .valid = true, .cpu = load, .gpu = load / 2,
         .mem_used_mb = 98591, .mem_total_mb = 130661,
         .temp_c = 35 + load / 10, .power_dw = 106 + load * 4, .gpu_mhz = 2405, .gpu_stuck = 0,
-        .ncores = 20, .host = "spark-demo", .source = SRC_USB, .fed_ms = uptime_ms(),
+        .ncores = 20, .host = "spark-demo", .source = SRC_USB, .fed_ms = spark_uptime_ms(),
     };
     for (int i = 0; i < 20; i++) {
         int v = load + ((i * 37) % 50) - 20;           // spread around `load`
