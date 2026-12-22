@@ -2,6 +2,7 @@
 //
 //   stat <cpu> <gpu> <mem_used_mb> <mem_total_mb> <temp_c> <power_dw> <cores> <host>
 //                      one sample (sparkesp32-agent pushes these 1/s over USB)
+//   dash <state> ...   optional sparkDash model/inference line (protocol v3)
 //   name <text>        header title, saved (quote it: name "Lab Spark"; name "" = hostname)
 //   rot none|ccw|cw    screen rotation, saved
 //   wifi [show] | ssids <a,b> | pass <pw> | url <url> | scan | clear
@@ -15,6 +16,7 @@
 #include "net.h"
 #include "settings.h"
 #include "spark_data.h"
+#include "spark_dash.h"
 #include "ui.h"
 
 #include <ctype.h>
@@ -161,11 +163,27 @@ static int cmd_stat(int argc, char **argv)
     return 0;
 }
 
+static int cmd_dash(int argc, char **argv)
+{
+    const char *why = NULL;
+    if (display_lock(3000) != ESP_OK) { printf("ERR lock\n"); return 1; }
+    int rc = spark_dash_apply_args(argc, argv, &why);
+    if (rc == 0) ui_update();
+    display_unlock();
+    if (rc != 0) {
+        printf("ERR dash %s\n", why ? why : "?");
+        return 1;
+    }
+    printf("OK dash\n");
+    return 0;
+}
+
 static int cmd_demo(int argc, char **argv)
 {
     int load = argc > 1 ? atoi(argv[1]) : 42;
     if (display_lock(3000) != ESP_OK) { printf("ERR lock\n"); return 1; }
     spark_demo(load);
+    spark_dash_demo();
     ui_update_now();
     display_unlock();
     printf("OK demo %d\n", load);
@@ -269,7 +287,7 @@ static int cmd_status(int argc, char **argv)
     char name[UI_TITLE_MAX + 1];
     settings_get("name", name, sizeof(name), "");
     printf("STATUS-BEGIN\n");
-    // the handshake: proto= tells the agent this board reads protocol v2 lines
+    // the handshake: proto= tells the agent this board reads protocol v3 (stat + optional dash)
     printf("fw=sparkesp32 version=%s idf=%s board=%s proto=%d\n", app->version, app->idf_ver, BOARD_ID,
            SPARK_PROTO);
     printf("name='%s' rot=%s\n", name, display_rot_name(display_get_rotation()));
@@ -279,15 +297,22 @@ static int cmd_status(int argc, char **argv)
            stack_free("net"), stack_free("tick"));
     if (display_lock(2000) == ESP_OK) {
         spark_t s = g_spark;
+        spark_dash_t d = g_dash;
         uint32_t age = spark_age_ms();
+        uint32_t dash_age = spark_dash_age_ms();
         status_t st = ui_status();
         display_unlock();
-        char b[8][16];
+        char b[8][16], db[7][16];
         printf("valid=%d age_ms=%ld src=%s host=%s cpu=%s gpu=%s mem=%s/%sMB temp=%s power_dw=%s "
                "cores=%d gpu_mhz=%s gpu_stuck=%s\n", s.valid, s.valid ? (long)age : -1L,
                spark_src_name(s.source), s.host[0] ? s.host : "-", fv(b[0], s.cpu), fv(b[1], s.gpu),
                fv(b[2], s.mem_used_mb), fv(b[3], s.mem_total_mb), fv(b[4], s.temp_c),
                fv(b[5], s.power_dw), s.ncores, fv(b[6], s.gpu_mhz), fv(b[7], s.gpu_stuck));
+        printf("dash valid=%d age_ms=%ld state=%s model=%s decode_x10=%s prefill_x10=%s slots=%s/%s "
+               "running=%s waiting=%s kv=%s\n", d.valid, d.valid ? (long)dash_age : -1L,
+               spark_dash_state_name(d.state), d.model[0] ? d.model : "-",
+               fv(db[0], d.decode_x10), fv(db[1], d.prefill_x10), fv(db[2], d.slots_active),
+               fv(db[3], d.slots_total), fv(db[4], d.running), fv(db[5], d.waiting), fv(db[6], d.kv_pct));
         printf("screen=%s reason='%s'\n", screen_name(st.screen), st.reason);
     }
     printf("wifi configured=%d connected=%d url=%d\n", net_wifi_configured(),
@@ -308,6 +333,7 @@ void console_start(void)
 
     const esp_console_cmd_t cmds[] = {
         { .command = "stat",   .help = "feed one sample",          .func = cmd_stat },
+        { .command = "dash",   .help = "feed sparkDash model line", .func = cmd_dash },
         { .command = "name",   .help = "set the header title",     .func = cmd_name },
         { .command = "rot",    .help = "rotation none|ccw|cw",     .func = cmd_rot },
         { .command = "wifi",   .help = "wifi config / scan",       .func = cmd_wifi },

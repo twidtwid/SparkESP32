@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define SPARK_PROTO     2            // the newest protocol the parser reads (docs/protocol.md)
+#define SPARK_PROTO     3            // newest protocol asked for (v3 adds optional dash line, docs/protocol.md)
 #define SPARK_MAX_CORES 32           // shown in one heatmap row; extras ignored
 #define SPARK_UNKNOWN   INT32_MIN    // a field the host couldn't measure
 #define SPARK_HOST_MAX  63           // RFC 1123 label length
@@ -50,6 +50,7 @@ typedef struct {
 
 extern spark_t g_spark;   // written only under display_lock()
 
+uint64_t    spark_uptime_ms(void);               // monotonic uptime in ms (freshness clocks)
 uint32_t    spark_now_ms(void);                  // monotonic, wraps after ~49 days
 uint32_t    spark_age_ms(void);                  // saturates at UINT32_MAX, also used if unfed
 int         spark_mem_pct(void);                 // 0-100, or SPARK_UNKNOWN

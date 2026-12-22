@@ -89,7 +89,8 @@ class CheckBoards(unittest.TestCase):
 
 
 class ReferenceLayout(unittest.TestCase):
-    """AGENTS.md: the C6's 480x480 layout must stay the same. Its values, as of 1.2.0."""
+    """AGENTS.md: the C6's 480x480 layout is the reference and stays pinned so board PRs
+    don't drift it. Updated in 1.6.0: shorter tiles make room for the sparkDash strip."""
 
     FROZEN = {
         "w": "480", "h": "480", "margin": "22", "title_y": "14", "title_w": "280",
@@ -99,9 +100,10 @@ class ReferenceLayout(unittest.TestCase):
         "ring_val_font": "&lv_font_montserrat_28", "ring_sub_font": "&lv_font_montserrat_14",
         "gpu_mhz_fmt": '"%dMHz"', "cores_y": "250", "cells_y": "276", "cells_h": "30",
         "cells_gap": "3", "tile_x": "{16,248}", "tile_y": "{322,322}", "tile_w": "216",
-        "tile_h": "142", "tile_radius": "14", "tile_pad": "16", "tile_label_y": "14",
+        "tile_h": "108", "tile_radius": "14", "tile_pad": "16", "tile_label_y": "14",
         "tile_value_y": "-12", "tile_label_font": "&lv_font_montserrat_16",
         "tile_value_font": "&lv_font_montserrat_48",
+        "dash_x": "16", "dash_y": "438", "dash_w": "448", "dash_h": "34",
     }
 
     def test_the_c6_layout_is_unchanged(self):

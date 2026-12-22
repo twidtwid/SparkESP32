@@ -1,15 +1,18 @@
-# Wire protocol (v2)
+# Wire protocol (v3)
 
-One sample is one line of ASCII text. The same line travels both ways to the display:
-written to its USB serial console, or returned as the body of `GET /stat`.
+A sample is one `stat` line of ASCII text, optionally followed by a `dash` line (v3).
+The same lines travel both ways to the display: written to its USB serial console, or
+returned as the body of `GET /stat`.
 
 ```
 stat <cpu> <gpu> <mem_used_mb> <mem_total_mb> <temp_c> <power_dw> <cores> <host> <gpu_mhz> <gpu_stuck>
+dash <state> <decode_x10> <prefill_x10> <running> <waiting> <slots_active> <slots_total> <kv_pct> <model>
 ```
 
-A **v1** line is the first 9 tokens, without `gpu_mhz` and `gpu_stuck`. Agents and
+A **v1** `stat` line is the first 9 tokens, without `gpu_mhz` and `gpu_stuck`. Agents and
 firmware from before 1.2 speak only v1; see [Versions](#versions) for how each side
-picks the form the other understands.
+picks the form the other understands. The `dash` line is optional and only exists in
+protocol v3; older boards and `GET /stat?v=2` never need it.
 
 | Field | Unit | Range | Source on the Spark |
 |---|---|---|---|
@@ -61,6 +64,54 @@ utilization or more count, because GB10 idle clocks float and say nothing:
 
 The verdict starts as `-` when the agent starts, which a power drain implies.
 
+### The sparkDash line (`dash`, v3)
+
+When the agent has an optional local [sparkDash](https://github.com/MiaAI-Lab/sparkDash)
+reader enabled (it auto-detects `http://127.0.0.1:5555`), a v3 response carries a second
+line after `stat`:
+
+```
+dash <state> <decode_x10> <prefill_x10> <running> <waiting> <slots_active> <slots_total> <kv_pct> <model>
+```
+
+| Field | Unit | Range | Source in sparkDash (`/api/sparks/:id/metrics`) |
+|---|---|---|---|
+| `state` | word | `ok`, `err`, `off` | `ok`: an `available` LLM entry with `measurementValid != false`; `err`: sparkDash answered but no LLM entry is usable; `off`: no sparkDash data (not running, token required/rejected, HTTP/parse error, disabled) |
+| `decode_x10` | tok/s × 10 | 0–1000000 or `-` | `metrics.llm[].generationTps` × 10 |
+| `prefill_x10` | tok/s × 10 | 0–1000000 or `-` | `metrics.llm[].prefillTps` × 10 |
+| `running` | count | 0–10000 or `-` | `requestsRunning` (or `slots.running`) |
+| `waiting` | count | 0–10000 or `-` | `requestsWaiting` (or `slots.waiting`) |
+| `slots_active` | count | 0–10000 or `-` | `slotsActive` (or `slots.running`) |
+| `slots_total` | count | 0–10000 or `-` | `slotsTotal` (or `slots.total`) |
+| `kv_pct` | % | 0–100 or `-` | `kvCacheUsage` × 100 |
+| `model` | text | 1–48 chars or `-` | `modelId` (or first `models[]`), characters `A–Z a–z 0–9 . _ : / -`; other characters become `_`, longer names are truncated to 48 |
+
+Examples (10 tokens each):
+
+```
+dash ok 421 12346 1 0 1 4 35 org/model
+dash err - - - - - - - -
+dash off - - - - - - - -
+```
+
+- **Unknown is `-`** for every numeric field and for `model` (empty model in the struct).
+- **Freshness:** a `dash` line is fresh for **10 s** (`SPARK_DASH_STALE_MS`). The C6
+  480×480 layout hides its model strip unless the `stat` feed is ONLINE, `g_dash.valid`
+  is true, `state` is `ok`, and the line is younger than 10 s. A missing, `err`, `off`,
+  malformed or stale `dash` line hides the strip; it never changes the `stat` sample,
+  rings, heatmap, tiles or the ONLINE/OFFLINE state.
+- **Strict parsing:** the firmware parser (`firmware/main/spark_dash.c`, tested by
+  `tests/test_dash.c`) accepts exactly 10 space-separated tokens with `argv[0] == "dash"`;
+  every number is a complete base-10 integer in range; `model` characters are restricted
+  and longer model tokens are truncated to 48 chars. On any failure the previous `g_dash`
+  is left untouched. Over HTTP, an absent or malformed second line clears the dash state
+  (`spark_dash_clear()`) rather than failing the stat sample.
+- **Vitals fallback:** if the primary vitals source fails (Sparkline stopped, or own
+  sampling lacks a GPU reading), the agent may use the sparkDash snapshot as a fallback
+  source (`source: "sparkdash"` in `/healthz`); sparkDash's MiB-like memory values are
+  converted to decimal MB (`round(MiB × 1048576 / 1000000)`) and per-core data is `-`
+  because sparkDash does not publish per-core CPU percentages.
+
 ## Validation
 
 The firmware parser (`firmware/main/spark_data.c`, tested by `tests/test_parser.c`) is
@@ -74,7 +125,9 @@ strict and all-or-nothing:
 - `host` contains only hostname characters.
 
 A v1 line leaves the board's `gpu_mhz` and `gpu_stuck` unknown: the GPU ring then shows no
-clock, as before v2.
+clock, as before v2. The separate `dash` line has its own strict parser and freshness
+clock; a bad `dash` line never affects `g_dash`'s neighbours in `g_spark` or the screen's
+ONLINE/OFFLINE state.
 
 ## Versions
 
@@ -82,14 +135,20 @@ Boards and agents are updated separately (a board on Wi-Fi somewhere else keeps 
 firmware when the Spark's agent is updated), so each side sends the newer form only to a
 reader that asks for it:
 
-- **USB.** The board's handshake line ends in `proto=2`. The agent sends v2 lines to a
-  board that says so, and v1 lines to one that doesn't (firmware before 1.2).
-- **HTTP.** `GET /stat` answers v1; `GET /stat?v=2` answers v2. Firmware from 1.2 on
-  appends `?v=2` (or `&v=2`) to its configured URL. Every agent release ignores a query
-  it doesn't know and answers v1, which the new parser still takes.
+- **USB.** The board's handshake line ends in `proto=3`. The agent sends the v2 `stat`
+  line plus, when available, the `dash` line to a board that says `proto=3` or higher; it
+  sends only v2 to a board that says `proto=2`, and only v1 to one that doesn't mention
+  protocol (firmware before 1.2). A v3 board tolerates an old agent that sends only `stat`.
+- **HTTP.** `GET /stat` answers v1; `GET /stat?v=2` answers v2; `GET /stat?v=3` answers
+  the v2 `stat` line, followed by the `dash` line if the agent has one (two lines in the
+  body, both counted in `Content-Length`). Firmware from 1.2 on appends `?v=2` (or
+  `&v=2`); firmware from 1.6 asks for `?v=3`. Every agent release caps `?v=` at its newest
+  protocol, so an old agent answers `?v=3` with a stat-only v2 line; every firmware from
+  1.2 still accepts that line even without the optional second line.
 
 Per-core values share one token because ESP-IDF's console splits a line into at most 31
-arguments, and a token per core would run out on bigger machines.
+arguments, and a token per core would run out on bigger machines. The `dash` line stays
+well under the 256-byte console limit (max model 48 chars, numeric fields bounded).
 
 ## USB transport
 
@@ -125,20 +184,23 @@ Hosts open a port with an advisory lock (`flock`). That keeps them out of a port
 program has locked the same way, and out of each other's way; it doesn't show that a
 program has the port open without locking it.
 
-The agent writes one `stat` line per second, terminated by `\n`. The board replies
-`OK stat` or `ERR stat <field>`. The console echoes input, and the agent discards
-everything it reads back.
+The agent writes one `stat` line per second, terminated by `\n`. A protocol v3 board also
+gets the optional `dash` line immediately after it (`stat ...\ndash ...\n`, each line under
+256 bytes); an old (`proto<=2`) board never gets the second line. The board replies
+`OK stat` or `ERR stat <field>`, and `OK dash` or `ERR dash <field>` for the dash line.
+The console echoes input, and the agent discards everything it reads back.
 
 Before writing anything, a host must confirm it's talking to SparkESP32 firmware. Send
 `status` and look for a line starting `fw=sparkesp32` before `STATUS-END`:
 
 ```
 STATUS-BEGIN
-fw=sparkesp32 version=1.2.0 idf=v5.5.6 board=waveshare-esp32c6-amoled-2.16 proto=2
+fw=sparkesp32 version=1.6.0 idf=v5.5.6 board=waveshare-esp32c6-amoled-2.16 proto=3
 name='Lab Spark' rot=cw
 heap_free=81160 min=72272
 stack_free repl=6344 net=7428 tick=4852
 valid=1 age_ms=412 src=usb host=spark-1a2b cpu=6 gpu=91 mem=46328/130661MB temp=60 power_dw=410 cores=20 gpu_mhz=2405 gpu_stuck=0
+dash valid=1 age_ms=412 state=ok model=org/model decode_x10=421 prefill_x10=12346 slots=1/4 running=1 waiting=0 kv=35
 screen=online reason='via USB'
 wifi configured=1 connected=1 url=1
 STATUS-END
@@ -171,8 +233,9 @@ The agent serves, on port 8787 by default:
 | Request | Response |
 |---|---|
 | `GET /stat` | `200`, `text/plain`, the v1 line + `\n`, with `Content-Length`. `503 stale` if the sampler hasn't produced a line in 5 s. |
-| `GET /stat?v=2` | the same, with the v2 line |
-| `GET /healthz` | `200`, JSON: version, sample age, display connection, each value broken out, and where the readings come from (`source`: `own` or `sparkline`). Asked from another machine, `display` and `sparkline` hold only their `state`, and `gpu_error` is left out: the serial port's path, Sparkline's URL and error texts are for the Spark itself (`curl localhost:8787/healthz`). |
+| `GET /stat?v=2` | the same, with the v2 line (unchanged) |
+| `GET /stat?v=3` | the v2 line + `\n`, followed by the optional `dash` line + `\n`; `Content-Length` covers the whole body. An agent without a sparkDash line answers stat-only. |
+| `GET /healthz` | `200`, JSON: version, sample age, display connection, each value broken out, and where the readings come from (`source`: `own`, `sparkline` or `sparkdash`). When sparkDash is configured it includes `sparkdash`: `{url, state, error}`. Asked from another machine, `display`, `sparkline` and `sparkdash` hold only their `state`, and `gpu_error` is left out: the serial port's path, Sparkline's/sparkDash's URLs and error texts are for the Spark itself (`curl localhost:8787/healthz`). Tokens are never included. |
 | anything else | `404` |
 
 The board polls `GET /stat` once a second with a 2.5 s timeout. It needs status 200, a
@@ -180,6 +243,11 @@ The board polls `GET /stat` once a second with a 2.5 s timeout. It needs status 
 read-only machine vitals, and the installed service answers only this host and the local
 subnet (`install.sh --lan` for another), as does the installer's ufw rule. The agent serves
 at most 16 requests at once and hangs up on one more.
+
+`GET /healthz`'s `sparkdash.state` is `ok` (usable LLM metrics), `err` (sparkDash answered
+but no usable LLM endpoint), `off` (not running / unreachable / disabled), `auth-required`
+(token missing or rejected) or `error` (HTTP/parse error). The local `error` string and
+`url` are stripped for remote clients; the token never appears anywhere.
 
 ## Console commands
 
@@ -192,6 +260,7 @@ there (`shot` answers `ERR lock` when the UI is busy, and ends in
 | Command | Reply ends with | |
 |---|---|---|
 | `stat …` | `OK stat` / `ERR stat <field>` | one sample |
+| `dash …` | `OK dash` / `ERR dash <field>` | optional sparkDash model/inference line (v3); `dash off - - - - - - - -` clears it |
 | `name "<text>"` | `OK name` | fixed header title, ≤24 printable ASCII, saved; `name ""` = use the feed's `host` |
 | `rot [none\|ccw\|cw]` | `OK rot [<current>]` | rotation; saved. `ERR rot <r> not supported on this board` for a rotation the board's layout can't show |
 | `wifi [show]` | `NET-END` | config + link + poll counters (never the password) |
@@ -201,7 +270,7 @@ there (`shot` answers `ERR lock` when the UI is busy, and ends in
 | `wifi scan` | `SCAN-END` | visible 2.4 GHz networks |
 | `wifi clear` | `OK wifi clear` | forget SSIDs, password, URL |
 | `status` | `STATUS-END` | see above; line 1 is the handshake |
-| `demo [load]` | `OK demo <n>` | synthetic sample, for bench QA |
+| `demo [load]` | `OK demo <n>` | synthetic stat + dash sample, for bench QA |
 | `shot` | `SHOT-END` | CRC'd base64 RGB565 framebuffer dump (`devctl.py shot` reassembles it) |
 
 Arguments with spaces or quotes use the console's quoting: wrap the argument in `"…"`,

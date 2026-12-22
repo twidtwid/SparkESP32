@@ -10,12 +10,15 @@ Samples once a second:
 or, on a Spark that runs a Sparkline agent (github.com/sfxnz/sparkline) and was set
 up to use it (install.sh does that), reads the same values from Sparkline's
 /api/v1/snapshot instead, and falls back to sampling itself if Sparkline stops
-answering.
+answering. If a local sparkDash dashboard is running, its snapshot is optionally
+used as a vitals fallback and its LLM metrics are published as a compact `dash`
+line (protocol v3; see docs/protocol.md) alongside the v2 `stat` line.
 
 It watches the GPU clock for the GB10's stuck-clock state (see ClockWatch), and
 publishes the same `stat` line (protocol v2, see docs/protocol.md) two ways:
     1. USB serial: pushed to the display while it's plugged in
     2. HTTP: GET /stat on :8787, polled by the display over Wi-Fi; GET /healthz is JSON
+Protocol v3 adds an optional second `dash` line (GET /stat?v=3, serial proto>=3).
 A display whose firmware predates protocol v2 gets the v1 line it understands.
 
 The serial side streams only to a device that answers the `status` handshake with
@@ -46,7 +49,7 @@ try:
 except ImportError:  # HTTP-only mode
     serial = None
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 log = logging.getLogger("sparkesp32")
 
 # The display's USB serial port: the chip's own USB-Serial/JTAG on most boards, or a
@@ -74,9 +77,14 @@ GPU_STALL_S = 10.0                    # it prints a line a second: this long sil
 NVSMI = ["nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu,temperature.gpu,power.draw,"
          "clocks.sm,clocks_event_reasons.active", "--format=csv,noheader,nounits", "-lms", "1000"]
 NVSMI_FIELDS = 5
-PROTO = 2                             # the newest wire protocol this agent speaks
+PROTO = 3                             # the newest wire protocol this agent speaks
 V1_TOKENS = 9                         # a v1 line is a v2 line without its last two fields
 MHZ_MAX = 10000                       # the firmware's range for gpu_mhz
+DASH_TOKENS = 10                      # dash line: command + 9 fields (docs/protocol.md)
+DASH_MODEL_MAX = 48                   # firmware console/model buffer bound
+DASH_DECODE_MAX = 1_000_000           # tok/s x10; larger values clamp
+DASH_COUNT_MAX = 10_000               # queue/slot counts
+DASH_OFF_LINE = "dash off - - - - - - - -"
 
 # The GB10 stuck-clock state (NVIDIA forum threads 386060, 387029 and 376039): under load the
 # GPU runs at 500-850 MHz and ~20 W instead of ~2,000-2,400 MHz, reports no clock event
@@ -92,6 +100,12 @@ IDLE_REASON = 0x1                     # NVML's GpuIdle event reason: not a limit
 SPARKLINE_TIMEOUT_S = 1.5             # one snapshot request; slower than this counts as a failure
 SPARKLINE_MAX_BYTES = 65536           # a snapshot is a few KB; more than this is not one
 SPARKLINE_RETRY_S = 30.0              # after a failure, sample ourselves this long before asking again
+SPARKDASH_URL_DEFAULT = "http://127.0.0.1:5555"
+SPARKDASH_TIMEOUT_S = 1.5             # one loopback request; slower than this counts as a failure
+SPARKDASH_MAX_BYTES = 524288          # a multi-unit snapshot can be tens of KB; cap it
+SPARKDASH_POLL_S = 2.0                # sparkDash itself polls about every 2 s
+SPARKDASH_RETRY_S = 30.0              # quiet backoff while sparkDash is not running
+SPARKDASH_STALE_S = 10.0              # vitals fallback uses only a snapshot this fresh
 
 
 UNKNOWN_GPU = (None,) * NVSMI_FIELDS
@@ -386,6 +400,307 @@ class SparklineSource:
         return {"url": self.url, "state": self.state, "error": self.error}
 
 
+class SparkDashHttpError(Exception):
+    """sparkDash answered with a non-200 HTTP status."""
+
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
+def _dash_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _dash_bound(v, hi):
+    if not _dash_num(v) or v < 0:
+        return None
+    return min(hi, int(round(v)))
+
+
+def _dash_pct(v):
+    if not _dash_num(v):
+        return None
+    return max(0, min(100, int(round(v))))
+
+
+def _dash_rate_x10(v):
+    if not _dash_num(v) or v < 0:
+        return None
+    return min(DASH_DECODE_MAX, int(round(v * 10)))
+
+
+def sanitize_dash_model(raw):
+    """One console token, at most DASH_MODEL_MAX chars; '-' when unknown."""
+    if not isinstance(raw, str):
+        return "-"
+    model = re.sub(r"[^A-Za-z0-9._:/-]", "_", raw.strip())[:DASH_MODEL_MAX]
+    return model or "-"
+
+
+def _dash_val(v):
+    return "-" if v is None else str(v)
+
+
+def make_dash_line(state, decode_x10=None, prefill_x10=None, running=None, waiting=None,
+                   slots_active=None, slots_total=None, kv_pct=None, model=None):
+    """The protocol v3 `dash` line: command + 9 fields (see docs/protocol.md)."""
+    model_token = "-" if model in (None, "", "-") else sanitize_dash_model(model)
+    return " ".join(("dash", state, _dash_val(decode_x10), _dash_val(prefill_x10), _dash_val(running),
+                     _dash_val(waiting), _dash_val(slots_active), _dash_val(slots_total),
+                     _dash_val(kv_pct), model_token))
+
+
+def parse_sparkdash_llm(snapshot):
+    """Pick the active LLM endpoint from a sparkDash /api/sparks/:id/metrics snapshot.
+
+    Returns the keyword fields for make_dash_line(). Raises ValueError on a reply that is
+    not a sparkDash snapshot; returns state="err" when sparkDash answered but has no usable
+    LLM endpoint."""
+    metrics = snapshot.get("metrics") if isinstance(snapshot, dict) else None
+    if not isinstance(metrics, dict):
+        raise ValueError("unrecognized sparkDash snapshot")
+    llms = metrics.get("llm")
+    if not isinstance(llms, list):
+        raise ValueError("unrecognized sparkDash metrics.llm")
+    valid = [e for e in llms if isinstance(e, dict) and e.get("available") is True
+             and e.get("measurementValid") is not False]
+    empty = dict(state="err", decode_x10=None, prefill_x10=None, running=None, waiting=None,
+                 slots_active=None, slots_total=None, kv_pct=None, model=None)
+    if not valid:
+        return empty
+
+    def slots_of(entry):
+        slots = entry.get("slots")
+        return slots if isinstance(slots, dict) else {}
+
+    def metric(entry, key, slot_key):
+        v = entry.get(key)
+        if not _dash_num(v):
+            v = slots_of(entry).get(slot_key)
+        return v if _dash_num(v) else None
+
+    def active_score(entry):
+        running = metric(entry, "requestsRunning", "running")
+        gen = entry.get("generationTps")
+        active = (running is not None and running > 0) or (_dash_num(gen) and gen > 0) \
+            or entry.get("decodeActive") is True or entry.get("prefillActive") is True
+        return (1 if active else 0, gen if _dash_num(gen) and gen > 0 else 0.0)
+
+    entry = sorted(valid, key=active_score, reverse=True)[0]
+    kv = entry.get("kvCacheUsage")
+    kv_pct = max(0, min(100, int(round(kv * 100)))) if _dash_num(kv) and 0 <= kv <= 1 else None
+    model = entry.get("modelId")
+    if not isinstance(model, str) or not model.strip():
+        models = entry.get("models")
+        model = next((m for m in models if isinstance(m, str) and m.strip()), None) \
+            if isinstance(models, list) else None
+    return dict(
+        state="ok",
+        decode_x10=_dash_rate_x10(entry.get("generationTps")),
+        prefill_x10=_dash_rate_x10(entry.get("prefillTps")),
+        running=_dash_bound(metric(entry, "requestsRunning", "running"), DASH_COUNT_MAX),
+        waiting=_dash_bound(metric(entry, "requestsWaiting", "waiting"), DASH_COUNT_MAX),
+        slots_active=_dash_bound(metric(entry, "slotsActive", "running"), DASH_COUNT_MAX),
+        slots_total=_dash_bound(metric(entry, "slotsTotal", "total"), DASH_COUNT_MAX),
+        kv_pct=kv_pct,
+        model=None if model is None else sanitize_dash_model(model),
+    )
+
+
+def _sparkdash_mib_to_decimal_mb(v):
+    """sparkDash stores memory in MiB-like MB (kB/1024); the display protocol is decimal MB."""
+    if not _dash_num(v) or v < 0:
+        return None
+    return max(0, min(2**31 - 1, int(round(float(v) * 1_048_576 / 1_000_000))))
+
+
+def parse_sparkdash_vitals(snapshot):
+    """Vitals from a sparkDash snapshot, in the stat line's units (decimal MB, deciwatts)."""
+    metrics = snapshot.get("metrics") if isinstance(snapshot, dict) else None
+    if not isinstance(metrics, dict):
+        raise ValueError("unrecognized sparkDash snapshot")
+    gpu = metrics.get("gpu") if isinstance(metrics.get("gpu"), dict) else {}
+    avail = gpu.get("metricAvailability") if isinstance(gpu.get("metricAvailability"), dict) else {}
+
+    def gpu_ok(key):
+        return avail.get(key) is not False
+
+    cpu = metrics.get("cpu") if isinstance(metrics.get("cpu"), dict) else {}
+    cpu_usage = None if cpu.get("usageAvailable") is False else _dash_pct(cpu.get("usage"))
+    gpu_usage = _dash_pct(gpu.get("usage")) if gpu_ok("usage") else None
+    temp_raw = gpu.get("temperature")
+    temp_c = int(round(temp_raw)) if _dash_num(temp_raw) and -50 <= temp_raw <= 150 \
+        and gpu_ok("temperature") else None
+    power = gpu.get("power") if isinstance(gpu.get("power"), dict) else {}
+    draw = power.get("draw")
+    power_dw = max(0, min(100000, int(round(draw * 10)))) if _dash_num(draw) and draw >= 0 \
+        and gpu_ok("powerDraw") else None
+
+    pool = metrics.get("unifiedMemory") if isinstance(metrics.get("unifiedMemory"), dict) else None
+    if not (pool and _dash_num(pool.get("total")) and pool.get("total") > 0):
+        pool = metrics.get("ram") if isinstance(metrics.get("ram"), dict) else None
+    mem_used_mb = mem_total_mb = None
+    if pool and _dash_num(pool.get("total")) and pool.get("total") > 0:
+        total = pool["total"]
+        used = pool.get("used")
+        if not _dash_num(used) and _dash_num(pool.get("available")):
+            used = total - pool["available"]
+        mem_total_mb = _sparkdash_mib_to_decimal_mb(total)
+        mem_used_mb = _sparkdash_mib_to_decimal_mb(used)
+        if mem_used_mb is not None and mem_total_mb is not None and mem_used_mb > mem_total_mb:
+            mem_used_mb = mem_total_mb
+    return dict(cpu=cpu_usage, gpu=gpu_usage, mem_used_mb=mem_used_mb, mem_total_mb=mem_total_mb,
+                temp_c=temp_c, power_dw=power_dw, cores=[], gpu_mhz=None, gpu_events=None)
+
+
+class SparkDashSource:
+    """Optional local sparkDash dashboard reader (github.com/MiaAI-Lab/sparkDash).
+
+    Probes /api/auth/status, picks this Spark's unit from /api/sparks (isLocal, hostname, or
+    SPARKDASH_SPARK_ID) and reads its metrics every SPARKDASH_POLL_S. When sparkDash is not
+    running it backs off quietly for SPARKDASH_RETRY_S. A token, when configured, is sent
+    only after the connection is seen to end on this host and never appears in health/logs.
+    """
+
+    def __init__(self, url=SPARKDASH_URL_DEFAULT, token="", spark_id=None, timeout=SPARKDASH_TIMEOUT_S,
+                 poll_interval=SPARKDASH_POLL_S, retry_interval=SPARKDASH_RETRY_S):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password \
+                or parsed.query or parsed.fragment:
+            raise ValueError(f"sparkDash URL must be http://host[:port][/path], not {url!r}")
+        self.url = url.rstrip("/")
+        self.host, self.port = parsed.hostname, parsed.port or 80
+        self.base_path = parsed.path.rstrip("/")
+        self._token = token or ""
+        self._spark_id = spark_id or ""
+        self.timeout, self.poll_interval, self.retry_interval = timeout, poll_interval, retry_interval
+        self.state, self.error = "off", None
+        self.line = DASH_OFF_LINE
+        self._unit_id = self._spark_id or None
+        self._next_poll_at = 0.0
+        self._vitals, self._vitals_at = None, -1e18
+
+    def _request(self, path, auth=True):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        try:
+            conn.connect()
+            if self._token and auth and not is_this_host(conn.sock):
+                raise ValueError(f"{self.host} isn't this host, so it doesn't get sparkDash's token: "
+                                 "use a loopback SPARKDASH_URL")
+            headers = {"Accept": "application/json"}
+            if self._token and auth:
+                headers["Authorization"] = f"Bearer {self._token}"
+            conn.request("GET", self.base_path + path, headers=headers)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                resp.read(1024)
+                raise SparkDashHttpError(resp.status)
+            body = resp.read(SPARKDASH_MAX_BYTES + 1)
+            if len(body) > SPARKDASH_MAX_BYTES:
+                raise ValueError(f"sparkDash reply over {SPARKDASH_MAX_BYTES} bytes")
+            return json.loads(body)
+        finally:
+            conn.close()
+
+    def _resolve_unit(self):
+        data = self._request("/api/sparks")
+        sparks = data.get("sparks") if isinstance(data, dict) else None
+        if not isinstance(sparks, list):
+            raise ValueError("unrecognized sparkDash /api/sparks reply")
+        units = [s for s in sparks if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]]
+        if not units:
+            raise ValueError("no Spark units in sparkDash")
+        for unit in units:
+            if unit.get("isLocal") is True:
+                return unit["id"]
+        host = short_hostname()
+        for unit in units:
+            if unit["id"] == host or unit.get("name") == host:
+                return unit["id"]
+        if len(units) == 1:
+            return units[0]["id"]
+        raise ValueError("no matching Spark unit (set SPARKDASH_SPARK_ID)")
+
+    def _fetch_snapshot(self):
+        if not self._unit_id:
+            self._unit_id = self._resolve_unit()
+        path = f"/api/sparks/{urllib.parse.quote(self._unit_id, safe='')}/metrics"
+        try:
+            return self._request(path)
+        except SparkDashHttpError as e:
+            if e.status == 404 and not self._spark_id:
+                self._unit_id = self._resolve_unit()
+                return self._request(f"/api/sparks/{urllib.parse.quote(self._unit_id, safe='')}/metrics")
+            raise
+
+    def _set_failure(self, state, error, now=None):
+        now = time.monotonic() if now is None else now
+        previous = (self.state, self.error)
+        self.state = state
+        self.error = str(error) if error else None
+        self.line = DASH_OFF_LINE
+        self._next_poll_at = now + self.retry_interval
+        if (self.state, self.error) != previous:
+            rl.warn("sparkdash", "sparkDash at %s: %s (%s); retrying every %.0fs",
+                    self.url, self.error, state, self.retry_interval)
+
+    def _poll_once(self):
+        auth = self._request("/api/auth/status")
+        if not isinstance(auth, dict) or "tokenRequired" not in auth or "authenticated" not in auth:
+            raise ValueError("unrecognized sparkDash /api/auth/status reply")
+        if auth.get("tokenRequired") is True and not self._token:
+            self._set_failure("auth-required", "SPARKDASH_TOKEN required")
+            return self.line
+        if auth.get("tokenRequired") is True and auth.get("authenticated") is not True:
+            self._set_failure("auth-required", "token rejected")
+            return self.line
+        snapshot = self._fetch_snapshot()
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("metrics"), dict):
+            raise ValueError("unrecognized sparkDash metrics snapshot")
+        parsed = parse_sparkdash_llm(snapshot)
+        vitals = parse_sparkdash_vitals(snapshot)
+        now = time.monotonic()
+        self._vitals, self._vitals_at = vitals, now
+        self._next_poll_at = now + self.poll_interval
+        previous_state = self.state
+        if parsed["state"] == "ok":
+            self.state, self.error = "ok", None
+        else:
+            self.state, self.error = "err", "no usable LLM metrics"
+        self.line = make_dash_line(**parsed)
+        if self.state != previous_state:
+            log.info("sparkDash at %s: %s", self.url, self.state)
+        return self.line
+
+    def poll(self):
+        """Refresh when due; returns the latest dash line (or DASH_OFF_LINE)."""
+        now = time.monotonic()
+        if now < self._next_poll_at:
+            return self.line
+        try:
+            return self._poll_once()
+        except SparkDashHttpError as e:
+            if e.status in (401, 403):
+                self._set_failure("auth-required", "token rejected", now)
+            else:
+                self._set_failure("error", str(e), now)
+        except (OSError, http.client.HTTPException) as e:
+            self._set_failure("off", str(e) or type(e).__name__, now)
+        except (ValueError, KeyError, TypeError, ArithmeticError, RecursionError) as e:
+            self._set_failure("error", str(e) or type(e).__name__, now)
+        return self.line
+
+    def read_vitals(self):
+        """Fresh vitals from the latest snapshot, or None; used only as a fallback source."""
+        if self._vitals is None or time.monotonic() - self._vitals_at > SPARKDASH_STALE_S:
+            return None
+        return dict(self._vitals, cores=list(self._vitals.get("cores") or []))
+
+    def health(self):
+        return {"url": self.url, "state": self.state, "error": self.error}
+
+
 def fmt(v):
     return "-" if v is None else str(v)
 
@@ -408,10 +723,12 @@ class Sampler:
     status, both read by the HTTP handler. Each is replaced whole, never mutated,
     so readers need no lock."""
 
-    def __init__(self, gpu, sparkline=None):
-        self.gpu, self.sparkline, self.host = gpu, sparkline, short_hostname()
+    def __init__(self, gpu, sparkline=None, sparkdash=None):
+        self.gpu, self.sparkline, self.sparkdash = gpu, sparkline, sparkdash
+        self.host = short_hostname()
         self.clock = ClockWatch()
         self.snap = (None, 0.0, {})          # (line, monotonic time of it, /healthz fields)
+        self.dash = (None, 0.0)              # (dash line, monotonic time of it)
         self.display = {"state": "searching"}    # the USB link, kept by serial_loop
         self._prev = read_cpu_times()
 
@@ -422,33 +739,60 @@ class Sampler:
         cores = [pct(p, c) for p, c in zip(self._prev[1:], cur[1:], strict=False)][:MAX_CORES]
         self._prev = cur
         memu, memt = read_mem_mb()
+        if self.sparkdash:
+            self.dash = (self.sparkdash.poll(), time.monotonic())
         got = self.sparkline.read() if self.sparkline else None
-        if got:
+        source = "sparkline" if got else None
+        if got is None:
+            if self.sparkline is None:
+                self.gpu.ensure_started()
+                own = self.gpu.latest()
+                if all(v is None for v in own) and self.sparkdash:
+                    got = self.sparkdash.read_vitals()
+                    if got is not None:
+                        source = "sparkdash"
+                if got is None:
+                    gpu, temp, pow_dw, mhz, events = own
+                    source = "own"
+            else:
+                # Sparkline is configured but failed/stopped: sparkDash is an optional
+                # fallback before sampling nvidia-smi ourselves.
+                self.gpu.ensure_started()
+                got = self.sparkdash.read_vitals() if self.sparkdash else None
+                if got is not None:
+                    source = "sparkdash"
+                else:
+                    gpu, temp, pow_dw, mhz, events = self.gpu.latest()
+                    source = "own"
+        if got is not None:
             cpu, gpu, memu, memt = got["cpu"], got["gpu"], got["mem_used_mb"], got["mem_total_mb"]
             temp, pow_dw, cores = got["temp_c"], got["power_dw"], got["cores"]
             mhz, events = got["gpu_mhz"], got["gpu_events"]
-        else:
-            self.gpu.ensure_started()
-            gpu, temp, pow_dw, mhz, events = self.gpu.latest()
         if mhz is not None and not 0 <= mhz <= MHZ_MAX:
             mhz = None                          # out of the firmware's range: it would drop the line
         stuck = self.clock.update(gpu, mhz, events)
-        line = (f"stat {cpu} {fmt(gpu)} {memu} {memt} {fmt(temp)} {fmt(pow_dw)} "
+        line = (f"stat {fmt(cpu)} {fmt(gpu)} {fmt(memu)} {fmt(memt)} {fmt(temp)} {fmt(pow_dw)} "
                 f"{','.join(map(str, cores)) or '-'} {self.host} "
                 f"{fmt(mhz)} {fmt(None if stuck is None else int(stuck))}")
         sample = dict(host=self.host, cpu=cpu, gpu=gpu, mem_used_mb=memu, mem_total_mb=memt,
                       temp_c=temp, power_w=None if pow_dw is None else pow_dw / 10,
                       gpu_mhz=mhz, gpu_clock_events=events, gpu_clock_stuck=stuck,
-                      cores=cores, source="sparkline" if got else "own",
+                      cores=cores, source=source,
                       gpu_source=self.gpu.state, gpu_error=self.gpu.error)
         if self.sparkline:
             sample["sparkline"] = self.sparkline.health()
+        if self.sparkdash:
+            sample["sparkdash"] = self.sparkdash.health()
         self.snap = (line, time.monotonic(), sample)
 
     def latest(self):
         """(line, at, sample); `at` is the monotonic time of that line, a protocol v2 line
         (wire_line() makes the v1 form)."""
         return self.snap
+
+    def latest_dash(self):
+        """(line, at) for the optional protocol v3 dash line; `at` is its monotonic time."""
+        return getattr(self, "dash", (None, 0.0))
 
 
 # ---------------------------------------------------------------- HTTP
@@ -469,6 +813,8 @@ def public_health(body):
     out["display"] = {"state": body["display"].get("state")}
     if "sparkline" in body:
         out["sparkline"] = {"state": body["sparkline"].get("state")}
+    if "sparkdash" in body:
+        out["sparkdash"] = {"state": body["sparkdash"].get("state")}
     return out
 
 
@@ -521,7 +867,14 @@ def make_handler(sampler):
                 if line is None or age > STALE_S:
                     self._send(503, "stale\n")
                 else:
-                    self._send(200, wire_line(line, asked_proto(query)) + "\n")
+                    proto = asked_proto(query)
+                    body = wire_line(line, proto)
+                    if proto >= 3:
+                        latest_dash = getattr(sampler, "latest_dash", None)
+                        dash_line = latest_dash()[0] if latest_dash else None
+                        if dash_line:
+                            body += "\n" + dash_line
+                    self._send(200, body + "\n")
             elif path == "/healthz":
                 body = dict(version=__version__, age_s=round(age, 2), display=sampler.display, **sample)
                 if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -693,7 +1046,13 @@ def serial_loop(sampler, explicit_port, stop, display=None):
                                    "proto": proto}
             line, at, _ = sampler.latest()
             if line and at != last_at:
-                ser.write((wire_line(line, proto) + "\n").encode())
+                out = wire_line(line, proto)
+                if proto >= 3:
+                    latest_dash = getattr(sampler, "latest_dash", None)
+                    dash_line = latest_dash()[0] if latest_dash else None
+                    if dash_line:
+                        out += "\n" + dash_line
+                ser.write((out + "\n").encode())
                 last_at = at
             if ser.in_waiting:              # drain console echo/replies so the
                 ser.read(ser.in_waiting)    # display's TX never backs up
@@ -732,6 +1091,13 @@ def main():
                     help="read from the Sparkline agent at this URL, on this host (http://auto:PORT "
                          "for its default-route address; token in $SPARKLINE_TOKEN); install.sh "
                          "sets both when it finds one")
+    ap.add_argument("--sparkdash-url", default=os.environ.get("SPARKDASH_URL") or SPARKDASH_URL_DEFAULT,
+                    help="local sparkDash dashboard URL to probe for model/inference metrics "
+                         f"(default {SPARKDASH_URL_DEFAULT}; token in $SPARKDASH_TOKEN)")
+    ap.add_argument("--sparkdash-spark-id", default=os.environ.get("SPARKDASH_SPARK_ID") or None,
+                    help="sparkDash unit id to use (default: the unit with isLocal or matching hostname)")
+    ap.add_argument("--no-sparkdash", action="store_true",
+                    help="do not probe sparkDash (SPARKDASH_DISABLE=1 does the same)")
     ap.add_argument("--version", action="version", version=__version__)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -741,9 +1107,17 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stop.set())
 
     token = os.environ.pop("SPARKLINE_TOKEN", "")     # popped: nvidia-smi doesn't inherit it
+    dash_token = os.environ.pop("SPARKDASH_TOKEN", "")  # same; never goes to the display or /healthz
     sparkline = SparklineSource(args.sparkline_url, token) if args.sparkline_url and token else None
+    dash_disabled = os.environ.get("SPARKDASH_DISABLE", "").strip().lower() in ("1", "true", "yes")
+    sparkdash = None
+    if not args.no_sparkdash and not dash_disabled:
+        try:
+            sparkdash = SparkDashSource(args.sparkdash_url, dash_token, args.sparkdash_spark_id)
+        except ValueError as e:
+            log.warning("sparkDash disabled: %s", e)
     gpu = GpuReader(stop)
-    sampler = Sampler(gpu, sparkline)
+    sampler = Sampler(gpu, sparkline, sparkdash)
     if sparkline is None:
         gpu.ensure_started()
         gpu.first.wait(2)          # so the first line already has GPU values, not "-"

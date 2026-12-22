@@ -16,6 +16,9 @@ load, the GPU clock, a per-core heatmap, device temperature and power draw, and 
   from `/proc`. Memory is shown in decimal GB, so it matches NVIDIA's dashboard (99 GB of 131 GB).
 - **Tells you when it doesn't know.** A missing reading shows as `--`, never as a fake zero.
   A feed that stops turns the screen to OFFLINE within 5 seconds.
+- **Shows [sparkDash](https://github.com/MiaAI-Lab/sparkDash) when it runs.** If sparkDash is
+  running locally, the C6 AMOLED adds a slim bottom strip with the active model, decode
+  tok/s, slots and KV-cache use. It hides itself when sparkDash is absent, idle or stale.
 - **Catches the GB10 stuck clock.** Some GB10 machines get stuck running the GPU at
   500–850 MHz under load, with nothing in the logs and no throttle reason. A reboot doesn't
   clear it; a full power drain does. The GPU ring shows the clock. When the agent sees that
@@ -193,6 +196,17 @@ under 1000 MHz with no throttle reason for 10 seconds, the ring turns amber and 
 under ONLINE reads **CLOCK STUCK**: the GB10's stuck-clock state, which only a full power
 drain clears (see [docs/troubleshooting.md](docs/troubleshooting.md#clock-stuck)).
 
+**sparkDash model strip.** When [sparkDash](https://github.com/MiaAI-Lab/sparkDash) is
+running on the same Spark, the reference C6 AMOLED shows a bottom strip with the active
+model, decode tok/s, slots and KV-cache use. The agent auto-detects sparkDash at
+`http://127.0.0.1:5555`; if it uses `SPARKDASH_TOKEN`, put `SPARKDASH_TOKEN=...` in a
+root-only `/etc/sparkesp32/sparkdash.env` (mode 0600; it is sent only to localhost and
+never reaches the display, `stat` or `/healthz`). Set `SPARKDASH_URL`, `SPARKDASH_SPARK_ID`,
+`--no-sparkdash` or `SPARKDASH_DISABLE=1` to change or disable detection. The strip is
+hidden whenever sparkDash is not running, has no usable LLM endpoint, or its line is older
+than 10 s; the rest of the screen is unaffected. Details:
+[docs/troubleshooting.md#the-sparkdash-model-strip](docs/troubleshooting.md#the-sparkdash-model-strip).
+
 ## For agents
 
 If you're an AI coding agent asked to set this up for someone, follow
@@ -213,18 +227,20 @@ DGX Spark                                         ESP32-C6 AMOLED
 └──────────────────────────────────┘    LAN     └──────────────────────────┘
 ```
 
-Both transports carry the same one-line text format
-(`stat 6 91 46328 130661 60 410 1,1,0,... spark-1a2b 2405 0`), described in
-[docs/protocol.md](docs/protocol.md). The agent is a few hundred lines of stdlib Python plus
-pyserial. The firmware is ESP-IDF 5.5 + LVGL 9.
+Both transports carry the same text format: protocol v2 `stat` line
+(`stat 6 91 46328 130661 60 410 1,1,0,... spark-1a2b 2405 0`) plus, for v3 readers, an
+optional second `dash` line with sparkDash's active model and inference rates. Protocol
+v3 is documented in [docs/protocol.md](docs/protocol.md). The agent is a few hundred lines
+of stdlib Python plus pyserial. The firmware is ESP-IDF 5.5 + LVGL 9.
 
 **Already running [Sparkline](https://github.com/sfxnz/sparkline)?** The installer notices
 its agent and has ours read Sparkline's samples instead of running `nvidia-smi` a second
 time, so the display and your Sparkline dashboard always show the same numbers. Sparkline's
 token stays on the Spark, in a file only root can read; the agent, which runs as a user of
 its own, sends it to this Spark's own address and nowhere else, and it never goes to the
-display. If Sparkline stops answering, the agent samples by itself until it's back.
-`--no-sparkline` turns this off.
+display. If Sparkline stops answering, the agent samples by itself until it's back (or
+uses a fresh sparkDash snapshot if one is running, converting its MiB memory values to
+decimal MB). `--no-sparkline` turns this off.
 
 ## Troubleshooting
 

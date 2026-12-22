@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## 1.6.0 — 2026-12-22
+
+### Added
+
+- **sparkDash support (protocol v3).** When [sparkDash](https://github.com/MiaAI-Lab/sparkDash)
+  is running on the Spark, the agent auto-detects it on `127.0.0.1:5555` and reads its
+  snapshot: the C6 AMOLED's bottom strip shows the active model, decode tok/s, slots and
+  KV-cache use, only while the stat feed and a fresh `dash ok` line are both live.
+  `SPARKDASH_URL`, `SPARKDASH_TOKEN` (loopback/local host only), `SPARKDASH_SPARK_ID` and
+  `--no-sparkdash` configure it. The v2 `stat` line, ONLINE/OFFLINE states and all other
+  boards are unchanged; sparkDash can also supply vitals as a fallback when the primary
+  source fails (MiB converted to decimal MB).
+
+### Changed
+
+- Protocol v3 adds an optional second `dash` line to `GET /stat?v=3` and to the USB push
+  for firmware that handshakes `proto=3`; older boards still receive the v2 line, and
+  `/stat?v=2` is unchanged. `spark_dash.c` parses it strictly with a 10 s freshness limit.
+- `agent/sparkesp32.service` reads the optional root-only `/etc/sparkesp32/sparkdash.env`.
+
 ## 1.5.0 — 2026-12-18
 
 ### Added

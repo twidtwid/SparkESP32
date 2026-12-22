@@ -15,6 +15,7 @@
 #include "display.h"
 #include "settings.h"
 #include "spark_data.h"
+#include "spark_dash.h"
 #include "ui.h"
 
 #include <ctype.h>
@@ -339,9 +340,18 @@ static uint32_t usb_age_ms(void)
     return g_spark.source == SRC_USB ? spark_age_ms() : UINT32_MAX;
 }
 
+static int split_line(char *line, char **argv, int max)
+{
+    char *tok = NULL;
+    int argc = 0;
+    for (char *t = strtok_r(line, " \t\r\n", &tok); t && argc < max; t = strtok_r(NULL, " \t\r\n", &tok))
+        argv[argc++] = t;
+    return argc;
+}
+
 static void poll_once(void)
 {
-    static char body[512];
+    static char body[768];                        // v2 stat line + optional v3 dash line
     char url[URL_MAX + 8];                         // + "?v=N"
     // Take display_lock before s_mtx, the same order as ui_status().
     if (display_lock(500) != ESP_OK) return;
@@ -353,18 +363,29 @@ static void poll_once(void)
     display_unlock();
     if (!poll) return;
     // Ask for the newest protocol the parser reads. Agents from before v2 ignore the query
-    // and answer v1, which the parser still takes (docs/protocol.md).
+    // and answer v1, which the parser still takes (docs/protocol.md). Agents with v3 may
+    // append a second `dash` line; older agents answer only the stat line.
     size_t n = strlen(url);
     snprintf(url + n, sizeof(url) - n, "%cv=%d", strchr(url, '?') ? '&' : '?', SPARK_PROTO);
 
     poll_info_t pi;
     char *argv[12];             // a v2 line is 11 tokens; one more catches a longer one
-    int argc = 0;
+    char *dargv[12];            // a v3 dash line is 10 tokens
+    int argc = 0, dargc = 0;
+    bool have_dash = false;
     int len = http_get(url, body, sizeof(body), &pi);
     if (len > 0) {
-        char *tok = NULL;
-        for (char *t = strtok_r(body, " \t\r\n", &tok); t && argc < 12; t = strtok_r(NULL, " \t\r\n", &tok))
-            argv[argc++] = t;
+        // First line is the stat sample; an optional second line is the sparkDash line.
+        char *nl = strchr(body, '\n');
+        if (nl) {
+            *nl = '\0';
+            char *line2 = nl + 1;
+            char *nl2 = strchr(line2, '\n');
+            if (nl2) *nl2 = '\0';
+            dargc = split_line(line2, dargv, 12);
+            have_dash = dargc > 0;
+        }
+        argc = split_line(body, argv, 12);
     }
 
     // Validate and commit as one operation with respect to both USB and
@@ -381,6 +402,13 @@ static void poll_once(void)
         const char *why = "too many fields: update the agent";
         parsed = argc < 12 && spark_apply_args(argc, argv, SRC_WIFI, &why) == 0;
         if (!parsed) snprintf(pi.error, sizeof(pi.error), "bad stat line (%s)", why);
+        if (parsed) {
+            // The dash line is optional and never affects stat/feed classification.
+            // An absent or malformed dash line clears the strip instead of leaving stale data.
+            const char *dwhy = NULL;
+            if (!(have_dash && dargc < 12 && spark_dash_apply_args(dargc, dargv, &dwhy) == 0))
+                spark_dash_clear();
+        }
     }
     s_feed = feed_classify(pi.connected, pi.sock_errno, pi.status, parsed);
     if (parsed) s_poll_ok++;

@@ -104,7 +104,12 @@ interactive() { [ -z "$YES" ] && [ -t 0 ]; }
 
 # ------------------------------------------------------------------ cleanup
 
-ufw_active() { command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "^Status: active"; }
+ufw_active() {
+    local status
+    command -v ufw >/dev/null || return 1
+    status="$(ufw status 2>/dev/null || true)"
+    grep -q "^Status: active" <<<"$status"
+}
 
 ufw_delete_ours() {   # the rule this installer tags "sparkesp32"
     ufw_active || return 0
