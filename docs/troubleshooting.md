@@ -206,10 +206,12 @@ curl -sS http://127.0.0.1:8787/healthz | python3 -m json.tool
   sudo systemctl restart sparkesp32
   ```
 
-  The token is sent only to localhost / this Spark and never appears in logs, `/healthz`
-  (local or remote), `stat` or on the display. `SPARKDASH_URL` and `SPARKDASH_SPARK_ID`
-  can go in the same file if sparkDash uses another port or the unit must be picked
-  explicitly (otherwise the agent picks the `isLocal` unit or one matching the hostname).
+  The token is sent only to true loopback targets (`127.0.0.1`, `::1` or `localhost`)
+  and never appears in logs, `/healthz` (local or remote), `stat` or on the display.
+  A token with a non-loopback `SPARKDASH_URL` (LAN/Tailscale IP) is refused.
+  `SPARKDASH_URL` and `SPARKDASH_SPARK_ID` can go in the same file if sparkDash uses
+  another port or the unit must be picked explicitly (otherwise the agent picks the
+  `isLocal` unit or one matching the hostname).
 - `"state": "err"`: sparkDash is running but none of its configured LLM endpoints has
   valid metrics (`available: false` or `measurementValid: false`), so the strip stays
   hidden instead of showing fake zeros.

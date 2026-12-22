@@ -26,6 +26,7 @@ The serial side streams only to a device that answers the `status` handshake wit
 (see serial_loop). Installed by install.sh as a systemd service.
 """
 import argparse
+from collections import namedtuple
 import http.client
 import ipaddress
 import json
@@ -105,7 +106,8 @@ SPARKDASH_TIMEOUT_S = 1.5             # one loopback request; slower than this c
 SPARKDASH_MAX_BYTES = 524288          # a multi-unit snapshot can be tens of KB; cap it
 SPARKDASH_POLL_S = 2.0                # sparkDash itself polls about every 2 s
 SPARKDASH_RETRY_S = 30.0              # quiet backoff while sparkDash is not running
-SPARKDASH_STALE_S = 10.0              # vitals fallback uses only a snapshot this fresh
+SPARKDASH_STALE_S = 10.0              # published data older than this is expired before use
+SPARKDASH_POLL_BUDGET_S = 5.0         # total per-poll budget across auth + discovery + metrics
 
 
 UNKNOWN_GPU = (None,) * NVSMI_FIELDS
@@ -408,6 +410,55 @@ class SparkDashHttpError(Exception):
         super().__init__(f"HTTP {status}")
 
 
+class SparkDashError(Exception):
+    """A fixed, safe, non-secret error code for sparkDash polling failures."""
+
+    def __init__(self, code, state="error"):
+        self.code = code
+        self.state = state
+        super().__init__(code)
+
+
+# Atomic snapshot published by the sparkDash worker: line/time/state/error/vitals all
+# belong to the same successful (or failed) acquisition and are never mutated in place.
+SparkDashSnapshot = namedtuple("SparkDashSnapshot", "line at state error vitals vitals_at")
+SparkDashVitals = namedtuple(
+    "SparkDashVitals",
+    "cpu gpu mem_used_mb mem_total_mb temp_c power_dw cores gpu_mhz gpu_events")
+
+
+def _valid_header_token(token):
+    return isinstance(token, str) and token.isascii() and \
+        all(0x21 <= ord(c) <= 0x7e for c in token)
+
+
+def _is_loopback_ip(value):
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None \
+        and ip.ipv4_mapped.is_loopback
+
+
+def is_loopback_host(host):
+    """True only for true loopback targets: localhost, 127/8 and ::1 (never LAN/Tailscale)."""
+    if not isinstance(host, str):
+        return False
+    return host.lower() == "localhost" or _is_loopback_ip(host)
+
+
+def is_loopback_peer(sock):
+    """True when the connected socket's peer address is a true loopback address."""
+    try:
+        peer = sock.getpeername()[0]
+    except (OSError, AttributeError, TypeError, IndexError):
+        return False
+    return _is_loopback_ip(peer)
+
+
 def _dash_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
@@ -550,6 +601,8 @@ def parse_sparkdash_vitals(snapshot):
         mem_used_mb = _sparkdash_mib_to_decimal_mb(used)
         if mem_used_mb is not None and mem_total_mb is not None and mem_used_mb > mem_total_mb:
             mem_used_mb = mem_total_mb
+    if all(v is None for v in (cpu_usage, gpu_usage, mem_used_mb, mem_total_mb, temp_c, power_dw)):
+        return None
     return dict(cpu=cpu_usage, gpu=gpu_usage, mem_used_mb=mem_used_mb, mem_total_mb=mem_total_mb,
                 temp_c=temp_c, power_dw=power_dw, cores=[], gpu_mhz=None, gpu_events=None)
 
@@ -557,60 +610,203 @@ def parse_sparkdash_vitals(snapshot):
 class SparkDashSource:
     """Optional local sparkDash dashboard reader (github.com/MiaAI-Lab/sparkDash).
 
-    Probes /api/auth/status, picks this Spark's unit from /api/sparks (isLocal, hostname, or
-    SPARKDASH_SPARK_ID) and reads its metrics every SPARKDASH_POLL_S. When sparkDash is not
-    running it backs off quietly for SPARKDASH_RETRY_S. A token, when configured, is sent
-    only after the connection is seen to end on this host and never appears in health/logs.
+    A dedicated daemon worker polls /api/auth/status, picks this Spark's unit from
+    /api/sparks (isLocal, hostname, or SPARKDASH_SPARK_ID) and reads its metrics every
+    SPARKDASH_POLL_S, publishing an immutable snapshot atomically under a lock. The main
+    stat loop only reads the latest snapshot, so a hanging or slow sparkDash never delays
+    /stat or the serial feed. When sparkDash is not running it backs off quietly for
+    SPARKDASH_RETRY_S. A token is accepted only for true loopback targets, is checked
+    against the connected peer before being sent, and never appears in health or logs.
     """
 
     def __init__(self, url=SPARKDASH_URL_DEFAULT, token="", spark_id=None, timeout=SPARKDASH_TIMEOUT_S,
-                 poll_interval=SPARKDASH_POLL_S, retry_interval=SPARKDASH_RETRY_S):
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password \
-                or parsed.query or parsed.fragment:
-            raise ValueError(f"sparkDash URL must be http://host[:port][/path], not {url!r}")
+                 poll_interval=SPARKDASH_POLL_S, retry_interval=SPARKDASH_RETRY_S,
+                 poll_budget=SPARKDASH_POLL_BUDGET_S):
+        if not isinstance(url, str):
+            raise ValueError("sparkDash URL must be http://host[:port][/path] without credentials, "
+                             "query or fragment")
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            port = parsed.port or 80
+        except ValueError:
+            raise ValueError("sparkDash URL must be http://host[:port][/path] without credentials, "
+                             "query or fragment") from None
+        if parsed.scheme != "http" or not parsed.hostname or parsed.username is not None \
+                or parsed.password is not None or parsed.query or parsed.fragment \
+                or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in url):
+            raise ValueError("sparkDash URL must be http://host[:port][/path] without credentials, "
+                             "query or fragment")
+        raw_token = token or ""
+        if raw_token and not is_loopback_host(parsed.hostname):
+            raise ValueError("SPARKDASH_TOKEN requires a loopback SPARKDASH_URL "
+                             "(127.0.0.1, ::1 or localhost)")
         self.url = url.rstrip("/")
-        self.host, self.port = parsed.hostname, parsed.port or 80
+        self.host, self.port = parsed.hostname, port
         self.base_path = parsed.path.rstrip("/")
-        self._token = token or ""
+        if raw_token and not _valid_header_token(raw_token):
+            self._token, self._token_problem = "", "SPARKDASH_TOKEN malformed"
+        else:
+            self._token, self._token_problem = raw_token, None
         self._spark_id = spark_id or ""
-        self.timeout, self.poll_interval, self.retry_interval = timeout, poll_interval, retry_interval
-        self.state, self.error = "off", None
-        self.line = DASH_OFF_LINE
+        self.timeout, self.poll_interval = timeout, poll_interval
+        self.retry_interval, self.poll_budget = retry_interval, poll_budget
+        self._lock = threading.Lock()
+        self._snapshot = SparkDashSnapshot(DASH_OFF_LINE, 0.0, "off", None, None, 0.0)
         self._unit_id = self._spark_id or None
         self._next_poll_at = 0.0
-        self._vitals, self._vitals_at = None, -1e18
+        self._thread = None
+        self._stop = None
 
-    def _request(self, path, auth=True):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+    # ---- atomic snapshot access -------------------------------------------------
+
+    def snapshot(self):
+        """The immutable current snapshot; safe to call from any thread."""
+        with self._lock:
+            return self._snapshot
+
+    @property
+    def line(self):
+        return self.snapshot().line
+
+    @property
+    def state(self):
+        return self.snapshot().state
+
+    @property
+    def error(self):
+        return self.snapshot().error
+
+    def latest_line(self):
+        """(line, at) stamped on successful acquisition; expired data becomes DASH_OFF_LINE."""
+        snap = self.snapshot()
+        if snap.at <= 0.0:
+            return (DASH_OFF_LINE, 0.0)
+        if time.monotonic() - snap.at > SPARKDASH_STALE_S:
+            return (DASH_OFF_LINE, snap.at)
+        return (snap.line, snap.at)
+
+    def read_vitals(self):
+        """Fresh vitals from the latest snapshot, or None; used only as a fallback source."""
+        snap = self.snapshot()
+        if snap.vitals is None or snap.vitals_at <= 0.0:
+            return None
+        if time.monotonic() - snap.vitals_at > SPARKDASH_STALE_S:
+            return None
+        v = snap.vitals
+        return dict(cpu=v.cpu, gpu=v.gpu, mem_used_mb=v.mem_used_mb, mem_total_mb=v.mem_total_mb,
+                    temp_c=v.temp_c, power_dw=v.power_dw, cores=list(v.cores),
+                    gpu_mhz=v.gpu_mhz, gpu_events=v.gpu_events)
+
+    def health(self):
+        snap = self.snapshot()
+        return {"url": self.url, "state": snap.state, "error": snap.error}
+
+    # ---- background worker ------------------------------------------------------
+
+    def start(self):
+        """Start the dedicated daemon polling worker (idempotent)."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._run, name="sparkdash", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            stop = self._stop
+        if stop is not None:
+            stop.set()
+
+    def close(self):
+        self.stop()
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.25)
+
+    def _run(self):
+        stop = self._stop
+        while stop is not None and not stop.is_set():
+            with self._lock:
+                next_at = self._next_poll_at
+            wait = max(0.0, next_at - time.monotonic())
+            if wait > 0.0:
+                if stop.wait(wait):
+                    break
+                continue
+            if stop.is_set():
+                break
+            self.sample_once()
+
+    def _publish_failure(self, state, error, now=None):
+        now = time.monotonic() if now is None else now
+        error = error if isinstance(error, str) and error else "error"
+        snap = SparkDashSnapshot(DASH_OFF_LINE, now, state, error, None, 0.0)
+        with self._lock:
+            previous = (self._snapshot.state, self._snapshot.error)
+            self._snapshot = snap
+            self._next_poll_at = now + self.retry_interval
+        if (state, error) != previous:
+            rl.warn("sparkdash", "sparkDash at %s: %s (%s); retrying every %.0fs",
+                    self.url, error, state, self.retry_interval)
+
+    # ---- HTTP -------------------------------------------------------------------
+
+    def _request(self, path, auth=True, deadline=None):
+        if self._token and auth:
+            if not is_loopback_host(self.host):
+                raise SparkDashError("token requires a loopback URL", "auth-required")
+            if not _valid_header_token(self._token):
+                raise SparkDashError("SPARKDASH_TOKEN malformed", "auth-required")
+
+        def remaining():
+            if deadline is None:
+                return self.timeout
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                raise TimeoutError
+            return min(self.timeout, left)
+
+        def arm(sock):
+            setter = getattr(sock, "settimeout", None)
+            if setter is not None:
+                setter(remaining())
+
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=remaining())
         try:
             conn.connect()
-            if self._token and auth and not is_this_host(conn.sock):
-                raise ValueError(f"{self.host} isn't this host, so it doesn't get sparkDash's token: "
-                                 "use a loopback SPARKDASH_URL")
+            arm(conn.sock)
+            if self._token and auth and not is_loopback_peer(conn.sock):
+                raise SparkDashError("token requires a loopback peer", "auth-required")
             headers = {"Accept": "application/json"}
             if self._token and auth:
                 headers["Authorization"] = f"Bearer {self._token}"
             conn.request("GET", self.base_path + path, headers=headers)
+            arm(conn.sock)
             resp = conn.getresponse()
             if resp.status != 200:
-                resp.read(1024)
+                try:
+                    resp.read(1024)
+                except (OSError, http.client.HTTPException):
+                    pass
                 raise SparkDashHttpError(resp.status)
+            arm(conn.sock)
             body = resp.read(SPARKDASH_MAX_BYTES + 1)
             if len(body) > SPARKDASH_MAX_BYTES:
-                raise ValueError(f"sparkDash reply over {SPARKDASH_MAX_BYTES} bytes")
+                raise SparkDashError("response too large")
             return json.loads(body)
         finally:
             conn.close()
 
-    def _resolve_unit(self):
-        data = self._request("/api/sparks")
+    def _resolve_unit(self, deadline):
+        data = self._request("/api/sparks", deadline=deadline)
         sparks = data.get("sparks") if isinstance(data, dict) else None
         if not isinstance(sparks, list):
-            raise ValueError("unrecognized sparkDash /api/sparks reply")
+            raise SparkDashError("invalid sparks reply")
         units = [s for s in sparks if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]]
         if not units:
-            raise ValueError("no Spark units in sparkDash")
+            raise SparkDashError("no Spark units in sparkDash")
         for unit in units:
             if unit.get("isLocal") is True:
                 return unit["id"]
@@ -618,87 +814,104 @@ class SparkDashSource:
         for unit in units:
             if unit["id"] == host or unit.get("name") == host:
                 return unit["id"]
-        if len(units) == 1:
-            return units[0]["id"]
-        raise ValueError("no matching Spark unit (set SPARKDASH_SPARK_ID)")
+        # A single unmatched unit is not necessarily this Spark: require an explicit
+        # SPARKDASH_SPARK_ID or a verified isLocal/hostname identity.
+        raise SparkDashError("no matching Spark unit (set SPARKDASH_SPARK_ID)")
 
-    def _fetch_snapshot(self):
+    def _fetch_snapshot(self, deadline):
         if not self._unit_id:
-            self._unit_id = self._resolve_unit()
+            self._unit_id = self._resolve_unit(deadline)
         path = f"/api/sparks/{urllib.parse.quote(self._unit_id, safe='')}/metrics"
         try:
-            return self._request(path)
+            return self._request(path, deadline=deadline)
         except SparkDashHttpError as e:
             if e.status == 404 and not self._spark_id:
-                self._unit_id = self._resolve_unit()
-                return self._request(f"/api/sparks/{urllib.parse.quote(self._unit_id, safe='')}/metrics")
+                self._unit_id = self._resolve_unit(deadline)
+                return self._request(
+                    f"/api/sparks/{urllib.parse.quote(self._unit_id, safe='')}/metrics", deadline=deadline)
             raise
 
-    def _set_failure(self, state, error, now=None):
-        now = time.monotonic() if now is None else now
-        previous = (self.state, self.error)
-        self.state = state
-        self.error = str(error) if error else None
-        self.line = DASH_OFF_LINE
-        self._next_poll_at = now + self.retry_interval
-        if (self.state, self.error) != previous:
-            rl.warn("sparkdash", "sparkDash at %s: %s (%s); retrying every %.0fs",
-                    self.url, self.error, state, self.retry_interval)
-
-    def _poll_once(self):
-        auth = self._request("/api/auth/status")
+    def _poll_once(self, deadline):
+        if self._token_problem:
+            raise SparkDashError(self._token_problem, "auth-required")
+        auth = self._request("/api/auth/status", deadline=deadline)
         if not isinstance(auth, dict) or "tokenRequired" not in auth or "authenticated" not in auth:
-            raise ValueError("unrecognized sparkDash /api/auth/status reply")
+            raise SparkDashError("invalid auth reply")
         if auth.get("tokenRequired") is True and not self._token:
-            self._set_failure("auth-required", "SPARKDASH_TOKEN required")
-            return self.line
+            raise SparkDashError("SPARKDASH_TOKEN required", "auth-required")
         if auth.get("tokenRequired") is True and auth.get("authenticated") is not True:
-            self._set_failure("auth-required", "token rejected")
-            return self.line
-        snapshot = self._fetch_snapshot()
+            raise SparkDashError("token rejected", "auth-required")
+        snapshot = self._fetch_snapshot(deadline)
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("metrics"), dict):
-            raise ValueError("unrecognized sparkDash metrics snapshot")
+            raise SparkDashError("invalid metrics snapshot")
+        if snapshot.get("online") is not True:
+            raise SparkDashError("spark unit offline", "off")
         parsed = parse_sparkdash_llm(snapshot)
-        vitals = parse_sparkdash_vitals(snapshot)
+        raw_vitals = parse_sparkdash_vitals(snapshot)
+        vitals = None
+        if raw_vitals is not None:
+            vitals = SparkDashVitals(
+                cpu=raw_vitals["cpu"], gpu=raw_vitals["gpu"],
+                mem_used_mb=raw_vitals["mem_used_mb"], mem_total_mb=raw_vitals["mem_total_mb"],
+                temp_c=raw_vitals["temp_c"], power_dw=raw_vitals["power_dw"],
+                cores=tuple(raw_vitals.get("cores") or ()),
+                gpu_mhz=raw_vitals["gpu_mhz"], gpu_events=raw_vitals["gpu_events"])
         now = time.monotonic()
-        self._vitals, self._vitals_at = vitals, now
-        self._next_poll_at = now + self.poll_interval
-        previous_state = self.state
-        if parsed["state"] == "ok":
-            self.state, self.error = "ok", None
-        else:
-            self.state, self.error = "err", "no usable LLM metrics"
-        self.line = make_dash_line(**parsed)
-        if self.state != previous_state:
-            log.info("sparkDash at %s: %s", self.url, self.state)
-        return self.line
+        state = "ok" if parsed["state"] == "ok" else "err"
+        error = None if state == "ok" else "no usable LLM metrics"
+        snap = SparkDashSnapshot(
+            line=make_dash_line(**parsed), at=now, state=state, error=error,
+            vitals=vitals, vitals_at=now if vitals is not None else 0.0)
+        with self._lock:
+            previous_state = self._snapshot.state
+            self._snapshot = snap
+            self._next_poll_at = now + self.poll_interval
+        if state != previous_state:
+            log.info("sparkDash at %s: %s", self.url, state)
+        return snap
 
-    def poll(self):
-        """Refresh when due; returns the latest dash line (or DASH_OFF_LINE)."""
+    def sample_once(self):
+        """Bounded synchronous single refresh (the worker thread and tests use this).
+
+        Every exception is mapped to a fixed, non-secret error code; raw exception text
+        (which can echo malformed Authorization headers or URLs) is never stored or logged.
+        """
         now = time.monotonic()
-        if now < self._next_poll_at:
-            return self.line
+        deadline = now + self.poll_budget
         try:
-            return self._poll_once()
+            return self._poll_once(deadline).line
+        except SparkDashError as e:
+            self._publish_failure(e.state, e.code, now)
         except SparkDashHttpError as e:
             if e.status in (401, 403):
-                self._set_failure("auth-required", "token rejected", now)
+                self._publish_failure("auth-required", "token rejected", now)
             else:
-                self._set_failure("error", str(e), now)
-        except (OSError, http.client.HTTPException) as e:
-            self._set_failure("off", str(e) or type(e).__name__, now)
-        except (ValueError, KeyError, TypeError, ArithmeticError, RecursionError) as e:
-            self._set_failure("error", str(e) or type(e).__name__, now)
-        return self.line
+                self._publish_failure("error", f"HTTP {int(e.status)}", now)
+        except TimeoutError:
+            self._publish_failure("off", "timed out", now)
+        except ConnectionRefusedError:
+            self._publish_failure("off", "connection refused", now)
+        except OSError as e:
+            err = e.errno if isinstance(e.errno, int) else None
+            self._publish_failure(
+                "off", f"network error ({err})" if err is not None else "network error", now)
+        except json.JSONDecodeError:
+            self._publish_failure("error", "invalid JSON", now)
+        except http.client.HTTPException:
+            self._publish_failure("error", "HTTP client error", now)
+        except (ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
+            self._publish_failure("error", "invalid response", now)
+        except Exception:
+            self._publish_failure("error", "unexpected error", now)
+        return DASH_OFF_LINE
 
-    def read_vitals(self):
-        """Fresh vitals from the latest snapshot, or None; used only as a fallback source."""
-        if self._vitals is None or time.monotonic() - self._vitals_at > SPARKDASH_STALE_S:
-            return None
-        return dict(self._vitals, cores=list(self._vitals.get("cores") or []))
-
-    def health(self):
-        return {"url": self.url, "state": self.state, "error": self.error}
+    def poll(self):
+        """Synchronous scheduled refresh for tools/tests; Sampler uses the background worker."""
+        with self._lock:
+            next_at = self._next_poll_at
+        if time.monotonic() < next_at:
+            return self.snapshot().line
+        return self.sample_once()
 
 
 def fmt(v):
@@ -728,9 +941,12 @@ class Sampler:
         self.host = short_hostname()
         self.clock = ClockWatch()
         self.snap = (None, 0.0, {})          # (line, monotonic time of it, /healthz fields)
-        self.dash = (None, 0.0)              # (dash line, monotonic time of it)
+        self.dash = (None, 0.0)              # (dash line, acquisition monotonic time)
         self.display = {"state": "searching"}    # the USB link, kept by serial_loop
         self._prev = read_cpu_times()
+        start = getattr(self.sparkdash, "start", None)
+        if callable(start):
+            start()                            # dedicated daemon worker; tick never blocks on HTTP
 
     def tick(self):
         cur = read_cpu_times()
@@ -740,34 +956,56 @@ class Sampler:
         self._prev = cur
         memu, memt = read_mem_mb()
         if self.sparkdash:
-            self.dash = (self.sparkdash.poll(), time.monotonic())
+            latest = getattr(self.sparkdash, "latest_line", None)
+            if callable(latest):
+                self.dash = latest()
         got = self.sparkline.read() if self.sparkline else None
-        source = "sparkline" if got else None
-        if got is None:
-            if self.sparkline is None:
-                self.gpu.ensure_started()
-                own = self.gpu.latest()
-                if all(v is None for v in own) and self.sparkdash:
-                    got = self.sparkdash.read_vitals()
-                    if got is not None:
-                        source = "sparkdash"
-                if got is None:
-                    gpu, temp, pow_dw, mhz, events = own
-                    source = "own"
-            else:
-                # Sparkline is configured but failed/stopped: sparkDash is an optional
-                # fallback before sampling nvidia-smi ourselves.
-                self.gpu.ensure_started()
-                got = self.sparkdash.read_vitals() if self.sparkdash else None
-                if got is not None:
-                    source = "sparkdash"
-                else:
-                    gpu, temp, pow_dw, mhz, events = self.gpu.latest()
-                    source = "own"
         if got is not None:
+            source = "sparkline"
             cpu, gpu, memu, memt = got["cpu"], got["gpu"], got["mem_used_mb"], got["mem_total_mb"]
             temp, pow_dw, cores = got["temp_c"], got["power_dw"], got["cores"]
             mhz, events = got["gpu_mhz"], got["gpu_events"]
+        else:
+            # Own readings are local and valid; a fresh sparkDash snapshot is an optional
+            # fallback merged field-wise so partial/missing sparkDash data never blanks
+            # out working local CPU, RAM, GPU or core readings.
+            self.gpu.ensure_started()
+            gpu, temp, pow_dw, mhz, events = self.gpu.latest()
+            source = "own"
+            own_gpu_dead = gpu is None and temp is None and pow_dw is None and mhz is None
+            if self.sparkdash and (self.sparkline is not None or own_gpu_dead):
+                fb = self.sparkdash.read_vitals()
+                if fb is not None:
+                    used = False
+                    if fb.get("cpu") is not None:
+                        cpu = fb["cpu"]
+                        used = True
+                    if fb.get("gpu") is not None:
+                        gpu = fb["gpu"]
+                        used = True
+                    if fb.get("mem_used_mb") is not None:
+                        memu = fb["mem_used_mb"]
+                        used = True
+                    if fb.get("mem_total_mb") is not None:
+                        memt = fb["mem_total_mb"]
+                        used = True
+                    if fb.get("temp_c") is not None:
+                        temp = fb["temp_c"]
+                        used = True
+                    if fb.get("power_dw") is not None:
+                        pow_dw = fb["power_dw"]
+                        used = True
+                    if fb.get("cores"):
+                        cores = fb["cores"]
+                        used = True
+                    if fb.get("gpu_mhz") is not None:
+                        mhz = fb["gpu_mhz"]
+                        used = True
+                    if fb.get("gpu_events") is not None:
+                        events = fb["gpu_events"]
+                        used = True
+                    if used:
+                        source = "sparkdash"
         if mhz is not None and not 0 <= mhz <= MHZ_MAX:
             mhz = None                          # out of the firmware's range: it would drop the line
         stuck = self.clock.update(gpu, mhz, events)
