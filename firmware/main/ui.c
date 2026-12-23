@@ -46,6 +46,9 @@ typedef struct {
                                             // segments around the center, this far out and
                                             // this thick, instead of a row (0: a row)
     int dash_x, dash_y, dash_w, dash_h;     // optional sparkDash LLM strip (dash_h == 0: none)
+    int dash_pad, dash_detail_w;            // inner pad / detail reserve (0: tile_pad / 196)
+    const lv_font_t *dash_font, *dash_detail_font; // model/detail fonts (0: tile_label_font/ring_sub_font)
+    bool dash_stacked;                      // model and detail on two lines (round 1.75")
 } layout_t;
 
 #if BOARD_UI_W == 480 && BOARD_UI_H == 480        // the C6 AMOLED: square, roomy
@@ -67,26 +70,30 @@ static const layout_t LAYOUTS[] = {{
     .w = 400, .h = 300,
     .margin = 14, .title_y = 8, .title_w = 220, .title_font = &lv_font_montserrat_28,
     .status_y = 12, .reason_y = 34, .dot = 12,
-    .ring_r = 52, .ring_w = 7, .ring_cx = {72, 200, 328}, .ring_cy = {116, 116, 116},
-    .ring_val_dy = -5, .ring_sub_dy = 14, .ring_title_dy = -7, .ring_val_font = &lv_font_montserrat_28,
+    .ring_r = 42, .ring_w = 7, .ring_cx = {72, 200, 328}, .ring_cy = {94, 94, 94},
+    .ring_val_dy = -5, .ring_sub_dy = 12, .ring_title_dy = -5, .ring_val_font = &lv_font_montserrat_28,
     .ring_sub_font = &lv_font_montserrat_14, .gpu_mhz_fmt = "%d MHz",
-    .cores_y = 182, .cells_y = 200, .cells_h = 22, .cells_gap = 2,
-    .tile_x = {14, 206}, .tile_y = {230, 230}, .tile_w = 180, .tile_h = 62,
+    .cores_y = 140, .cells_y = 158, .cells_h = 20, .cells_gap = 2,
+    .tile_x = {14, 206}, .tile_y = {184, 184}, .tile_w = 180, .tile_h = 62,
     .tile_radius = 8, .tile_pad = 10, .tile_label_y = 5, .tile_value_y = -4,
     .tile_label_font = &lv_font_montserrat_16, .tile_value_font = &lv_font_montserrat_28,
+    .dash_x = 14, .dash_y = 252, .dash_w = 372, .dash_h = 34,
 }};
 #elif BOARD_UI_W == 320 && BOARD_UI_H == 240      // 2.8" landscape (the S3 TFT): tight
 static const layout_t LAYOUTS[] = {{
     .w = 320, .h = 240,
-    .margin = 10, .title_y = 8, .title_w = 170, .title_font = &lv_font_montserrat_24,
-    .status_y = 8, .reason_y = 28, .dot = 10,
-    .ring_r = 42, .ring_w = 6, .ring_cx = {56, 160, 264}, .ring_cy = {92, 92, 92},
-    .ring_val_dy = -5, .ring_sub_dy = 12, .ring_title_dy = -4, .ring_val_font = &lv_font_montserrat_24,
+    .margin = 10, .title_y = 4, .title_w = 170, .title_font = &lv_font_montserrat_24,
+    .status_y = 4, .reason_y = 22, .dot = 10,
+    .ring_r = 40, .ring_w = 6, .ring_cx = {50, 160, 270}, .ring_cy = {80, 80, 80},
+    .ring_val_dy = -5, .ring_sub_dy = 12, .ring_title_dy = -6, .ring_val_font = &lv_font_montserrat_24,
     .ring_sub_font = &lv_font_montserrat_12, .gpu_mhz_fmt = "%dMHz",   // a 4-digit clock fits this small ring
-    .cores_y = 152, .cells_y = 168, .cells_h = 14, .cells_gap = 1,
-    .tile_x = {10, 164}, .tile_y = {186, 186}, .tile_w = 146, .tile_h = 52,
-    .tile_radius = 8, .tile_pad = 8, .tile_label_y = 3, .tile_value_y = -2,
-    .tile_label_font = &lv_font_montserrat_14, .tile_value_font = &lv_font_montserrat_28,
+    .cores_y = 123, .cells_y = 141, .cells_h = 12, .cells_gap = 1,
+    .tile_x = {10, 164}, .tile_y = {155, 155}, .tile_w = 146, .tile_h = 48,
+    .tile_radius = 8, .tile_pad = 8, .tile_label_y = 2, .tile_value_y = -1,
+    .tile_label_font = &lv_font_montserrat_14, .tile_value_font = &lv_font_montserrat_24,
+    .dash_x = 10, .dash_y = 207, .dash_w = 300, .dash_h = 28,
+    .dash_pad = 6, .dash_detail_w = 172,
+    .dash_font = &lv_font_montserrat_12, .dash_detail_font = &lv_font_montserrat_12,
 }};
 #elif BOARD_UI_W == 792 && BOARD_UI_H == 272      // 5.79" e-paper (the Elecrow): wide, or tall
 // "100%" in the rings' 36 px is 92 px wide and clears the arc by 5 px; a tile is as wide
@@ -96,25 +103,30 @@ static const layout_t LAYOUTS[] = {{
     .w = 792, .h = 272,
     .margin = 16, .title_y = 6, .title_w = 440, .title_font = &lv_font_montserrat_28,
     .status_y = 10, .reason_y = 32, .dot = 12,
-    .ring_r = 64, .ring_w = 9, .ring_cx = {80, 218, 356}, .ring_cy = {128, 128, 128},
+    .ring_r = 64, .ring_w = 9, .ring_cx = {80, 218, 356}, .ring_cy = {116, 116, 116},
     .ring_val_dy = -6, .ring_sub_dy = 24, .ring_title_dy = -6, .ring_val_font = &lv_font_montserrat_36,
     .ring_sub_font = &lv_font_montserrat_16, .gpu_mhz_fmt = "%d MHz",
-    .cores_y = 204, .cells_y = 226, .cells_h = 34, .cells_gap = 4,
-    .tile_x = {432, 608}, .tile_y = {64, 64}, .tile_w = 168, .tile_h = 128,
+    .cores_y = 178, .cells_y = 196, .cells_h = 22, .cells_gap = 4,
+    .tile_x = {432, 608}, .tile_y = {56, 56}, .tile_w = 168, .tile_h = 112,
     .tile_radius = 10, .tile_pad = 12, .tile_label_y = 10, .tile_value_y = -10,
     .tile_label_font = &lv_font_montserrat_16, .tile_value_font = &lv_font_montserrat_36,
+    .dash_x = 16, .dash_y = 226, .dash_w = 760, .dash_h = 30,
+    .dash_detail_w = 230,
 }, {
     // tall (rot ccw): the board on its short end; the rings stacked, the tiles under the cores
     .w = 272, .h = 792,
     .margin = 16, .title_y = 12, .title_w = 240, .title_font = &lv_font_montserrat_28,
     .status_y = 56, .reason_y = 78, .dot = 12,
-    .ring_r = 64, .ring_w = 9, .ring_cx = {136, 136, 136}, .ring_cy = {170, 314, 458},
+    .ring_r = 64, .ring_w = 9, .ring_cx = {136, 136, 136}, .ring_cy = {164, 298, 432},
     .ring_val_dy = -6, .ring_sub_dy = 24, .ring_title_dy = -6, .ring_val_font = &lv_font_montserrat_36,
     .ring_sub_font = &lv_font_montserrat_16, .gpu_mhz_fmt = "%d MHz",
-    .cores_y = 534, .cells_y = 556, .cells_h = 40, .cells_gap = 2,
-    .tile_x = {16, 16}, .tile_y = {610, 700}, .tile_w = 240, .tile_h = 82,
+    .cores_y = 498, .cells_y = 516, .cells_h = 30, .cells_gap = 2,
+    .tile_x = {16, 16}, .tile_y = {552, 644}, .tile_w = 240, .tile_h = 84,
     .tile_radius = 10, .tile_pad = 12, .tile_label_y = 8, .tile_value_y = -8,
     .tile_label_font = &lv_font_montserrat_16, .tile_value_font = &lv_font_montserrat_36,
+    .dash_x = 16, .dash_y = 736, .dash_w = 240, .dash_h = 40,
+    .dash_pad = 4, .dash_font = &lv_font_montserrat_14, .dash_detail_font = &lv_font_montserrat_14,
+    .dash_stacked = true,
 }};
 #elif BOARD_UI_W == 466 && BOARD_UI_H == 466      // 1.75" round AMOLED under a convex lens (the LilyGo)
 // The glass is a circle of radius 233, but the lens over it magnifies the middle and
@@ -128,9 +140,12 @@ static const layout_t LAYOUTS[] = {{
     .ring_r = 48, .ring_w = 8, .ring_cx = {135, 233, 331}, .ring_cy = {242, 242, 242},
     .ring_val_dy = -5, .ring_sub_dy = 14, .ring_title_dy = -7, .ring_val_font = &lv_font_montserrat_28,
     .ring_sub_font = &lv_font_montserrat_12, .gpu_mhz_fmt = "%dMHz",   // a 4-digit clock fits this ring
-    .tile_x = {125, 235}, .tile_y = {296, 296}, .tile_w = 106, .tile_h = 58,
-    .tile_radius = 12, .tile_pad = 5, .tile_label_y = 5, .tile_value_y = -3,
+    .tile_x = {125, 235}, .tile_y = {296, 296}, .tile_w = 106, .tile_h = 50,
+    .tile_radius = 12, .tile_pad = 5, .tile_label_y = 3, .tile_value_y = -2,
     .tile_label_font = &lv_font_montserrat_12, .tile_value_font = &lv_font_montserrat_24,
+    .dash_x = 157, .dash_y = 348, .dash_w = 152, .dash_h = 30,
+    .dash_pad = 2, .dash_font = &lv_font_montserrat_12, .dash_detail_font = &lv_font_montserrat_12,
+    .dash_stacked = true,
 }};
 #else
 #error "no UI layout for this board's BOARD_UI_W x BOARD_UI_H: add one here (docs/adding-a-device.md)"
@@ -187,6 +202,11 @@ static int       s_ncells;
 static lv_obj_t *s_temp_val, *s_pow_val;
 static lv_obj_t *s_dash, *s_dash_dot, *s_dash_model, *s_dash_detail;
 static bool       s_dash_shown;
+// Original (un-ellipsized) strings last handed to the labels. LV_LABEL_LONG_MODE_DOTS
+// mutates the label's own text in place, so lv_label_get_text() cannot be used to tell
+// whether the source changed; compare against these caches instead.
+static char s_dash_model_text[SPARK_DASH_MODEL_MAX + 1];
+static char s_dash_detail_text[72];
 static const char *s_shown_label, *s_shown_reason;   // the header at the last redraw
 static uint32_t    s_shown_ms;
 
@@ -416,39 +436,82 @@ void ui_init(const char *name)
     s_temp_val = make_tile(0, "DEVICE TEMP");
     s_pow_val = make_tile(1, "DEVICE POWER");
 
-    // Optional sparkDash model/inference strip, only on layouts that reserve room
-    // (dash_h == 0 everywhere else). Hidden until a fresh `dash ok` line arrives.
+    // Optional sparkDash model/inference strip. All six board layouts reserve room
+    // for it; the C6 layout leaves the optional fields zero and falls back to its
+    // original fonts/padding/detail reserve, keeping that reference look unchanged.
+    // Hidden until a fresh `dash ok` line arrives, and hidden again when off/err/stale.
     s_dash = s_dash_dot = s_dash_model = s_dash_detail = NULL;
     s_dash_shown = false;
+    s_dash_model_text[0] = '\0';
+    s_dash_detail_text[0] = '\0';
     if (L->dash_h > 0 && L->dash_w > 0) {
+        int pad = L->dash_pad > 0 ? L->dash_pad : L->tile_pad;
+        int detail_w = L->dash_detail_w > 0 ? L->dash_detail_w : 196;
+#if BOARD_DISPLAY_MONO
+        const int border_w = 2;   // the outline is drawn inside the card
+#else
+        const int border_w = 0;
+#endif
+        int inner_w = L->dash_w - 2 * pad - 2 * border_w;
+        int inner_h = L->dash_h - 2 * border_w;
+        const lv_font_t *dfont = L->dash_font ? L->dash_font : L->tile_label_font;
+        const lv_font_t *detail_font = L->dash_detail_font ? L->dash_detail_font : L->ring_sub_font;
+        int model_line_h = lv_font_get_line_height(dfont);
+        int detail_line_h = lv_font_get_line_height(detail_font);
+        int radius = L->dash_h >= 34 ? 10 : 7;
+
         s_dash = lv_obj_create(s_scr);
         lv_obj_remove_style_all(s_dash);
         lv_obj_set_pos(s_dash, L->dash_x, L->dash_y);
         lv_obj_set_size(s_dash, L->dash_w, L->dash_h);
         lv_obj_set_style_bg_color(s_dash, C_CARD, 0);
         lv_obj_set_style_bg_opa(s_dash, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(s_dash, 10, 0);
+        lv_obj_set_style_radius(s_dash, radius, 0);
 #if BOARD_DISPLAY_MONO
-        lv_obj_set_style_border_width(s_dash, 2, 0);   // white on white: the outline is the card
+        lv_obj_set_style_border_width(s_dash, border_w, 0);   // white on white: the outline is the card
         lv_obj_set_style_border_color(s_dash, C_TRACK, 0);
 #endif
         lv_obj_set_scrollable(s_dash, false);
 
-        s_dash_dot = lv_obj_create(s_dash);
-        lv_obj_remove_style_all(s_dash_dot);
-        lv_obj_set_size(s_dash_dot, 6, 6);
-        lv_obj_set_style_radius(s_dash_dot, 3, 0);
-        lv_obj_set_style_bg_color(s_dash_dot, C_GREEN, 0);
-        lv_obj_set_style_bg_opa(s_dash_dot, LV_OPA_COVER, 0);
-        lv_obj_align(s_dash_dot, LV_ALIGN_LEFT_MID, L->tile_pad, 0);
+        if (L->dash_stacked) {
+            // Round 1.75" and tall e-paper: two centered single-line labels inside a narrow strip.
+            int line_h = model_line_h + detail_line_h;
+            int vpad = (inner_h - line_h) / 2;
+            if (vpad < 0) vpad = 0;
+            s_dash_model = mklabel(s_dash, dfont, C_WHITE, "");
+            lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_width(s_dash_model, inner_w);
+            lv_obj_set_height(s_dash_model, model_line_h);   // one line: never wrap before ellipsis
+            lv_obj_set_style_text_align(s_dash_model, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_align(s_dash_model, LV_ALIGN_TOP_MID, 0, vpad);
+            s_dash_detail = mklabel(s_dash, detail_font, C_DIM, "");
+            lv_label_set_long_mode(s_dash_detail, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_width(s_dash_detail, inner_w);
+            lv_obj_set_height(s_dash_detail, detail_line_h);
+            lv_obj_set_style_text_align(s_dash_detail, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_align(s_dash_detail, LV_ALIGN_BOTTOM_MID, 0, -vpad);
+        } else {
+            s_dash_dot = lv_obj_create(s_dash);
+            lv_obj_remove_style_all(s_dash_dot);
+            lv_obj_set_size(s_dash_dot, 6, 6);
+            lv_obj_set_style_radius(s_dash_dot, 3, 0);
+            lv_obj_set_style_bg_color(s_dash_dot, C_GREEN, 0);
+            lv_obj_set_style_bg_opa(s_dash_dot, LV_OPA_COVER, 0);
+            lv_obj_align(s_dash_dot, LV_ALIGN_LEFT_MID, pad, 0);
 
-        s_dash_model = mklabel(s_dash, L->tile_label_font, C_WHITE, "");
-        lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_width(s_dash_model, L->dash_w - 2 * L->tile_pad - 12 - 196);
-        lv_obj_align(s_dash_model, LV_ALIGN_LEFT_MID, L->tile_pad + 12, 0);
+            s_dash_model = mklabel(s_dash, dfont, C_WHITE, "");
+            lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_width(s_dash_model, inner_w - 12 - detail_w);
+            lv_obj_set_height(s_dash_model, model_line_h);   // one line: never wrap before ellipsis
+            lv_obj_align(s_dash_model, LV_ALIGN_LEFT_MID, pad + 12, 0);
 
-        s_dash_detail = mklabel(s_dash, L->ring_sub_font, C_DIM, "");
-        lv_obj_align(s_dash_detail, LV_ALIGN_RIGHT_MID, -L->tile_pad, 0);
+            s_dash_detail = mklabel(s_dash, detail_font, C_DIM, "");
+            lv_label_set_long_mode(s_dash_detail, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_width(s_dash_detail, detail_w);
+            lv_obj_set_height(s_dash_detail, detail_line_h);
+            lv_obj_set_style_text_align(s_dash_detail, LV_TEXT_ALIGN_RIGHT, 0);
+            lv_obj_align(s_dash_detail, LV_ALIGN_RIGHT_MID, -pad, 0);
+        }
 
         lv_obj_set_hidden(s_dash, true);
     }
@@ -601,7 +664,12 @@ static void update(bool now)
     }
 
     if (s_dash) {
-        lv_obj_set_hidden(s_dash, !show_dash);
+        // Touch the hidden state and labels only when they actually change: an
+        // unchanged hidden strip costs no LVGL invalidation and no e-paper refresh.
+        if (show_dash != s_dash_shown) {
+            lv_obj_set_hidden(s_dash, !show_dash);
+            s_dash_shown = show_dash;
+        }
         if (show_dash) {
             char detail[72], dec[16], slots[24], kv[16];
             if (g_dash.decode_x10 != SPARK_UNKNOWN)
@@ -621,10 +689,18 @@ static void update(bool now)
             else
                 strlcpy(kv, "--", sizeof(kv));
             snprintf(detail, sizeof(detail), "%s tok/s | %s | KV %s", dec, slots, kv);
-            lv_label_set_text(s_dash_model, g_dash.model[0] ? g_dash.model : "-");
-            lv_label_set_text(s_dash_detail, detail);
+            const char *model = g_dash.model[0] ? g_dash.model : "-";
+            // Compare against the un-ellipsized source caches: DOTS mutates the label's
+            // own text in place (adding "..."), so lv_label_get_text() is not a source.
+            if (strcmp(s_dash_model_text, model) != 0) {
+                strlcpy(s_dash_model_text, model, sizeof(s_dash_model_text));
+                lv_label_set_text(s_dash_model, s_dash_model_text);
+            }
+            if (strcmp(s_dash_detail_text, detail) != 0) {
+                strlcpy(s_dash_detail_text, detail, sizeof(s_dash_detail_text));
+                lv_label_set_text(s_dash_detail, s_dash_detail_text);
+            }
         }
-        s_dash_shown = show_dash;
     }
 }
 

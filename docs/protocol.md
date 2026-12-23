@@ -95,11 +95,19 @@ dash off - - - - - - - -
 ```
 
 - **Unknown is `-`** for every numeric field and for `model` (empty model in the struct).
-- **Freshness:** a `dash` line is fresh for **10 s** (`SPARK_DASH_STALE_MS`). The C6
-  480×480 layout hides its model strip unless the `stat` feed is ONLINE, `g_dash.valid`
-  is true, `state` is `ok`, and the line is younger than 10 s. A missing, `err`, `off`,
-  malformed or stale `dash` line hides the strip; it never changes the `stat` sample,
-  rings, heatmap, tiles or the ONLINE/OFFLINE state.
+- **Freshness:** a `dash` line is fresh for **10 s** (`SPARK_DASH_STALE_MS`). Every
+  supported board layout — C6 480×480, round LilyGo 466×466, 320×240 TFT, 400×300
+  RLCD/e-paper, and the 5.79" e-paper in both wide 792×272 and tall 272×792 — reserves
+  a bottom sparkDash strip and hides it unless the `stat` feed is ONLINE, `g_dash.valid`
+  is true, `state` is `ok`, and the line is younger than 10 s. The round 1.75" AMOLED and
+  the tall 5.79" e-paper use a two-line strip inside their narrower chord; the other
+  boards use a single line. A missing, `err`, `off`, malformed or stale `dash` line hides
+  the strip; it never changes the `stat` sample, rings, heatmap, tiles or the
+  ONLINE/OFFLINE state.
+- **E-paper hygiene:** the dash strip is only touched when its visibility or text
+  actually changes (hidden/unchanged updates cause no redraw), and the e-paper
+  `display.c` skips frames identical to the glass and uses partial refreshes for
+  appeared/hidden/changed strip content — no full flash for a dash update.
 - **Strict parsing:** the firmware parser (`firmware/main/spark_dash.c`, tested by
   `tests/test_dash.c`) accepts exactly 10 space-separated tokens with `argv[0] == "dash"`;
   every number is a complete base-10 integer in range; `model` characters are restricted

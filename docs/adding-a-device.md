@@ -229,6 +229,15 @@ for the title and the ring values: turn it on in your board's `sdkconfig.default
 every element for overlaps with `tools/devctl.py demoshot`, at loads 0, 70 and 100
 (the widest numbers).
 
+Every layout also reserves a bottom **sparkDash strip**: set `dash_x`, `dash_y`,
+`dash_w` and `dash_h` (`dash_h > 0`) so it fits inside the canvas without overlapping
+the tiles, cores or header. Optional `dash_pad`, `dash_detail_w`, `dash_font` and
+`dash_detail_font` tune the text boxes; set `dash_stacked = true` on a narrow or round
+screen to stack the model and the `tok/s | slots | KV` detail on two centred lines.
+Long model names ellipsize in the label (`LV_LABEL_LONG_MODE_DOTS`). On a round screen
+keep all four strip corners inside the readable circle; `tests/test_boards.py` parses
+every layout and checks the strip bounds, overlaps, round chord and formatted text fit.
+
 ### 7. Build, check, flash
 
 ```bash
