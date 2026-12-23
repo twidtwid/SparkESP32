@@ -207,6 +207,11 @@ hidden whenever sparkDash is not running, has no usable LLM endpoint, or its lin
 than 10 s; the rest of the screen is unaffected. Details:
 [docs/troubleshooting.md#the-sparkdash-model-strip](docs/troubleshooting.md#the-sparkdash-model-strip).
 
+<p>
+  <img src="assets/sparkdash-demo.png" alt="C6 AMOLED showing the sparkDash model strip" height="240"><br>
+  <sub>sparkDash model strip on the C6 AMOLED: active model, decode speed, slots and KV-cache use.</sub>
+</p>
+
 ## For agents
 
 If you're an AI coding agent asked to set this up for someone, follow
