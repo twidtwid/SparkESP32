@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Changed
+
+- The sparkDash model/inference strip now appears on **all six supported boards**, not
+  just the C6 AMOLED: single-line on the 320×240 TFT, 400×300 RLCD and e-paper, and wide
+  5.79" e-paper; two-line inside the chord on the round LilyGo 1.75" AMOLED and the tall
+  5.79" e-paper. Hidden/unchanged strips cost no e-paper redraw, and the strip stays
+  hidden when sparkDash is off, in error or stale (>10 s).
+
 ## 1.6.0 — 2026-12-22
 
 ### Added

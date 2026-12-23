@@ -175,17 +175,22 @@ To sample on the Spark without Sparkline, run `sudo ./install.sh --no-sparkline`
 
 ## The sparkDash model strip
 
-On the reference C6 AMOLED (480×480), a slim strip at the bottom shows the active model
-from [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (for example
-`org/model   42.1 tok/s | 1/4 | KV 35%`). It is only shown while all of these are true:
+On all six supported boards, a slim strip at the bottom shows the active model from
+[sparkDash](https://github.com/MiaAI-Lab/sparkDash) (for example
+`org/model   42.1 tok/s | 1/4 | KV 35%`). The C6 AMOLED, 320×240 TFT, 400×300
+RLCD/e-paper and wide 5.79" e-paper use a single line; the round 1.75" AMOLED and the
+5.79" e-paper on its side (272×792) use a compact two-line strip within their narrower
+chord. It is only shown while all of these are true:
 
 - the `stat` feed is ONLINE (the rings are live), and
 - the agent has a fresh `dash ok` line (protocol v3) from sparkDash, not older than 10 s.
 
 It hides itself immediately when sparkDash is not running, has no usable LLM endpoint
 (`dash err`), requires a token the agent doesn't have, or returns an HTTP/parse error
-(`dash off`). The stat rings, heatmap, tiles, ONLINE/OFFLINE and other boards are
-unaffected. On the Spark, check:
+(`dash off`). The stat rings, heatmap, tiles and ONLINE/OFFLINE are unaffected on every
+board. On the monochrome RLCD and e-papers the strip is a high-contrast outlined card;
+on the e-papers a hidden or unchanged strip causes no redraw, and an appearing/hiding
+strip is a partial refresh (no full flash). On the Spark, check:
 
 ```bash
 curl -sS http://127.0.0.1:8787/healthz | python3 -m json.tool

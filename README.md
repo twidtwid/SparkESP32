@@ -197,8 +197,10 @@ under ONLINE reads **CLOCK STUCK**: the GB10's stuck-clock state, which only a f
 drain clears (see [docs/troubleshooting.md](docs/troubleshooting.md#clock-stuck)).
 
 **sparkDash model strip.** When [sparkDash](https://github.com/MiaAI-Lab/sparkDash) is
-running on the same Spark, the reference C6 AMOLED shows a bottom strip with the active
-model, decode tok/s, slots and KV-cache use. The agent auto-detects sparkDash at
+running on the same Spark, **every supported board** shows a bottom strip with the active
+model, decode tok/s, slots and KV-cache use: a single line on the C6 AMOLED, TFT, RLCD and
+400×300 e-paper (and the 5.79" wide e-paper), and a compact two-line strip on the round
+1.75" AMOLED and the 5.79" e-paper on its side. The agent auto-detects sparkDash at
 `http://127.0.0.1:5555`; if it uses `SPARKDASH_TOKEN`, put `SPARKDASH_TOKEN=...` in a
 root-only `/etc/sparkesp32/sparkdash.env` (mode 0600; it is sent only to localhost and
 never reaches the display, `stat` or `/healthz`). Set `SPARKDASH_URL`, `SPARKDASH_SPARK_ID`,
@@ -209,7 +211,7 @@ than 10 s; the rest of the screen is unaffected. Details:
 
 <p>
   <img src="assets/sparkdash-demo.png" alt="C6 AMOLED showing the sparkDash model strip" height="240"><br>
-  <sub>sparkDash model strip on the C6 AMOLED: active model, decode speed, slots and KV-cache use.</sub>
+  <sub>sparkDash model strip on the C6 AMOLED (all six boards have it): active model, decode speed, slots and KV-cache use.</sub>
 </p>
 
 ## For agents
