@@ -447,7 +447,13 @@ void ui_init(const char *name)
     if (L->dash_h > 0 && L->dash_w > 0) {
         int pad = L->dash_pad > 0 ? L->dash_pad : L->tile_pad;
         int detail_w = L->dash_detail_w > 0 ? L->dash_detail_w : 196;
-        int inner_w = L->dash_w - 2 * pad;
+#if BOARD_DISPLAY_MONO
+        const int border_w = 2;   // the outline is drawn inside the card
+#else
+        const int border_w = 0;
+#endif
+        int inner_w = L->dash_w - 2 * pad - 2 * border_w;
+        int inner_h = L->dash_h - 2 * border_w;
         const lv_font_t *dfont = L->dash_font ? L->dash_font : L->tile_label_font;
         const lv_font_t *detail_font = L->dash_detail_font ? L->dash_detail_font : L->ring_sub_font;
         int model_line_h = lv_font_get_line_height(dfont);
@@ -462,7 +468,7 @@ void ui_init(const char *name)
         lv_obj_set_style_bg_opa(s_dash, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(s_dash, radius, 0);
 #if BOARD_DISPLAY_MONO
-        lv_obj_set_style_border_width(s_dash, 2, 0);   // white on white: the outline is the card
+        lv_obj_set_style_border_width(s_dash, border_w, 0);   // white on white: the outline is the card
         lv_obj_set_style_border_color(s_dash, C_TRACK, 0);
 #endif
         lv_obj_set_scrollable(s_dash, false);
@@ -470,7 +476,7 @@ void ui_init(const char *name)
         if (L->dash_stacked) {
             // Round 1.75" and tall e-paper: two centered single-line labels inside a narrow strip.
             int line_h = model_line_h + detail_line_h;
-            int vpad = (L->dash_h - line_h) / 2;
+            int vpad = (inner_h - line_h) / 2;
             if (vpad < 0) vpad = 0;
             s_dash_model = mklabel(s_dash, dfont, C_WHITE, "");
             lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);

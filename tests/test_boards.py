@@ -107,18 +107,52 @@ def _ui_layouts():
     return out
 
 
+def _mono_canvases():
+    """Canvas shapes whose boards draw the 2 px monochrome outline (both orientations)."""
+    out = set()
+    for board in check_boards.boards():
+        cfg = (ROOT / "firmware" / "boards" / board / "board" / "include" / "board_config.h").read_text()
+        if not re.search(r"#define\s+BOARD_DISPLAY_MONO\s+1\b", cfg):
+            continue
+        w = int(re.search(r"#define\s+BOARD_UI_W\s+(\d+)", cfg).group(1))
+        h = int(re.search(r"#define\s+BOARD_UI_H\s+(\d+)", cfg).group(1))
+        out.update({(w, h), (h, w)})
+    return out
+
+
+_MONO_CANVASES = _mono_canvases()
+
+
 def _dash_metrics(lay):
     pad = lay.get("dash_pad", 0) or lay.get("tile_pad", 0)
     detail_w = lay.get("dash_detail_w", 0) or 196
     font = lay.get("dash_font") or lay.get("tile_label_font")
     detail_font = lay.get("dash_detail_font") or lay.get("ring_sub_font")
     stacked = bool(lay.get("dash_stacked", False))
-    inner = lay["dash_w"] - 2 * pad
+    border = 2 if (lay["w"], lay["h"]) in _MONO_CANVASES else 0
+    # Both the outline and the inner padding are inside the card, so labels and
+    # stacked rows must fit within dash_w/h minus 2*border and 2*pad.
+    inner_w = lay["dash_w"] - 2 * pad - 2 * border
+    inner_h = lay["dash_h"] - 2 * border
+    line_h = FONT_LINE_H[_font_size(font)]
+    detail_line_h = FONT_LINE_H[_font_size(detail_font)]
+    vpad = max(0, (inner_h - (line_h + detail_line_h)) // 2) if stacked else None
     return {
-        "pad": pad, "stacked": stacked, "font": font, "detail_font": detail_font,
-        "model_w": inner if stacked else inner - 12 - detail_w,
-        "detail_w": inner if stacked else detail_w,
+        "pad": pad, "border": border, "stacked": stacked, "font": font,
+        "detail_font": detail_font, "inner_w": inner_w, "inner_h": inner_h,
+        "line_h": line_h, "detail_line_h": detail_line_h, "vpad": vpad,
+        "model_w": inner_w if stacked else inner_w - 12 - detail_w,
+        "detail_w": inner_w if stacked else detail_w,
     }
+
+
+def _stacked_label_gap(lay, m):
+    """Vertical gap between stacked labels, with align() anchored inside the border."""
+    model_top = m["border"] + m["vpad"]
+    model_bottom = model_top + m["line_h"]
+    detail_bottom = lay["dash_h"] - m["border"] - m["vpad"]
+    detail_top = detail_bottom - m["detail_line_h"]
+    return detail_top - model_bottom, model_top, detail_top, detail_bottom
 
 
 def _rects_overlap(a, b):
@@ -321,12 +355,10 @@ class DashStripLayouts(unittest.TestCase):
             for model in models:
                 self.assertLessEqual(_text_px(m["font"], model), m["model_w"], f"{label} {model}")
             self.assertLessEqual(_text_px(m["detail_font"], detail), m["detail_w"], label)
-            line_h = FONT_LINE_H[_font_size(m["font"])]
-            detail_h = FONT_LINE_H[_font_size(m["detail_font"])]
             if m["stacked"]:
-                self.assertLessEqual(line_h + detail_h, lay["dash_h"], label)
+                self.assertLessEqual(m["line_h"] + m["detail_line_h"], m["inner_h"], label)
             else:
-                self.assertLessEqual(max(line_h, detail_h), lay["dash_h"], label)
+                self.assertLessEqual(max(m["line_h"], m["detail_line_h"]), m["inner_h"], label)
 
         # Narrow 320px color TFT: the common formatted line and higher-but-realistic
         # values fit inside the reserved detail box; model label keeps ~100px.
@@ -407,7 +439,8 @@ class DashStripLayouts(unittest.TestCase):
                     self.assertIn("lv_obj_set_height(s_dash_model, model_line_h);", src, label)
 
         # The 33-char Qwen3-235B name is wider than the model box on every board except
-        # the wide 5.79" e-paper (494 px): those layouts rely on the single-line DOTS label.
+        # the wide 5.79" e-paper (490 px inside its border): those layouts rely on the
+        # single-line DOTS label.
         long_name = long_models[0]
         for block, idx, expect_overflow in [
                 ((480, 480), 0, True), ((466, 466), 0, True), ((320, 240), 0, True),
@@ -421,8 +454,71 @@ class DashStripLayouts(unittest.TestCase):
         for lay in (self.layouts[(466, 466)][0], self.layouts[(792, 272)][1]):
             m = _dash_metrics(lay)
             self.assertTrue(m["stacked"])
-            self.assertLessEqual(FONT_LINE_H[_font_size(m["font"])] * 2, lay["dash_h"])
+            self.assertLessEqual(m["line_h"] * 2, m["inner_h"])
             self.assertGreater(_text_px(m["font"], long_models[1]), m["model_w"])
+
+    def test_dash_strip_border_aware_inner_bounds_and_stacked_gap(self):
+        src = (ROOT / "firmware" / "main" / "ui.c").read_text()
+        # Mono outlines are drawn inside the card: inner width/height must subtract
+        # 2*border_w, and stacked vpad must be computed from inner_h (not dash_h).
+        self.assertIn("const int border_w = 2;", src)
+        self.assertIn("const int border_w = 0;", src)
+        self.assertIn("int inner_w = L->dash_w - 2 * pad - 2 * border_w;", src)
+        self.assertIn("int inner_h = L->dash_h - 2 * border_w;", src)
+        self.assertIn("int vpad = (inner_h - line_h) / 2;", src)
+        self.assertIn("lv_obj_set_style_border_width(s_dash, border_w, 0);", src)
+
+        # Expected (border, inner_w, inner_h, model_w, detail_w) per layout, with the
+        # 2 px border subtracted on the mono RLCD/e-paper cards.
+        expected = {
+            (480, 480): [(0, 416, 34, 208, 196)],
+            (466, 466): [(0, 148, 30, 148, 148)],
+            (320, 240): [(0, 288, 28, 104, 172)],
+            (400, 300): [(2, 348, 30, 140, 196)],
+            (792, 272): [(2, 732, 26, 490, 230), (2, 228, 36, 228, 228)],
+        }
+        self.assertEqual(set(expected), set(self.layouts))
+        for block, entries in expected.items():
+            for idx, (border, inner_w, inner_h, model_w, detail_w) in enumerate(entries):
+                self.assertLess(idx, len(self.layouts[block]))
+                lay = self.layouts[block][idx]
+                m = _dash_metrics(lay)
+                label = f"{lay['w']}x{lay['h']}[{idx}]"
+                self.assertEqual(m["border"], border, label)
+                self.assertEqual(m["inner_w"], inner_w, label)
+                self.assertEqual(m["inner_h"], inner_h, label)
+                self.assertEqual(m["model_w"], model_w, label)
+                self.assertEqual(m["detail_w"], detail_w, label)
+                self.assertEqual(m["inner_w"],
+                                 lay["dash_w"] - 2 * m["pad"] - 2 * border, label)
+                self.assertEqual(m["inner_h"], lay["dash_h"] - 2 * border, label)
+                if m["stacked"]:
+                    self.assertEqual(
+                        m["vpad"],
+                        max(0, (inner_h - m["line_h"] - m["detail_line_h"]) // 2), label)
+                    gap, model_top, detail_top, detail_bottom = _stacked_label_gap(lay, m)
+                    self.assertGreaterEqual(gap, 0, label)
+                    self.assertGreaterEqual(model_top, border, label)
+                    self.assertGreaterEqual(detail_top, border, label)
+                    self.assertLessEqual(detail_bottom, lay["dash_h"] - border, label)
+                else:
+                    self.assertLessEqual(max(m["line_h"], m["detail_line_h"]), inner_h, label)
+
+        # Tall 272x792 mono strip: outer h=40, 2 px outline each side -> inner_h=36;
+        # two Montserrat-14 lines (16+16) leave vpad=2, meeting at y=20 with 0 px overlap.
+        tall = self.layouts[(792, 272)][1]
+        tm = _dash_metrics(tall)
+        self.assertEqual((tm["border"], tm["vpad"]), (2, 2))
+        gap, model_top, detail_top, detail_bottom = _stacked_label_gap(tall, tm)
+        self.assertEqual((gap, model_top, detail_top, detail_bottom), (0, 4, 20, 36))
+
+        # Round LilyGo 466x466 (no border): inner_h=30, two 12 px lines (15+15) -> vpad=0,
+        # meeting at y=15 with 0 px overlap.
+        rnd = self.layouts[(466, 466)][0]
+        rm = _dash_metrics(rnd)
+        self.assertEqual((rm["border"], rm["vpad"]), (0, 0))
+        gap, model_top, detail_top, detail_bottom = _stacked_label_gap(rnd, rm)
+        self.assertEqual((gap, model_top, detail_top, detail_bottom), (0, 0, 15, 30))
 
     def test_epaper_dash_refresh_hygiene(self):
         src = (ROOT / "firmware" / "main" / "ui.c").read_text()
