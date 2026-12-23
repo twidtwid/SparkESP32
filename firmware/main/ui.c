@@ -202,6 +202,11 @@ static int       s_ncells;
 static lv_obj_t *s_temp_val, *s_pow_val;
 static lv_obj_t *s_dash, *s_dash_dot, *s_dash_model, *s_dash_detail;
 static bool       s_dash_shown;
+// Original (un-ellipsized) strings last handed to the labels. LV_LABEL_LONG_MODE_DOTS
+// mutates the label's own text in place, so lv_label_get_text() cannot be used to tell
+// whether the source changed; compare against these caches instead.
+static char s_dash_model_text[SPARK_DASH_MODEL_MAX + 1];
+static char s_dash_detail_text[72];
 static const char *s_shown_label, *s_shown_reason;   // the header at the last redraw
 static uint32_t    s_shown_ms;
 
@@ -437,11 +442,16 @@ void ui_init(const char *name)
     // Hidden until a fresh `dash ok` line arrives, and hidden again when off/err/stale.
     s_dash = s_dash_dot = s_dash_model = s_dash_detail = NULL;
     s_dash_shown = false;
+    s_dash_model_text[0] = '\0';
+    s_dash_detail_text[0] = '\0';
     if (L->dash_h > 0 && L->dash_w > 0) {
         int pad = L->dash_pad > 0 ? L->dash_pad : L->tile_pad;
         int detail_w = L->dash_detail_w > 0 ? L->dash_detail_w : 196;
+        int inner_w = L->dash_w - 2 * pad;
         const lv_font_t *dfont = L->dash_font ? L->dash_font : L->tile_label_font;
         const lv_font_t *detail_font = L->dash_detail_font ? L->dash_detail_font : L->ring_sub_font;
+        int model_line_h = lv_font_get_line_height(dfont);
+        int detail_line_h = lv_font_get_line_height(detail_font);
         int radius = L->dash_h >= 34 ? 10 : 7;
 
         s_dash = lv_obj_create(s_scr);
@@ -458,18 +468,20 @@ void ui_init(const char *name)
         lv_obj_set_scrollable(s_dash, false);
 
         if (L->dash_stacked) {
-            // Round 1.75" and tall e-paper: two centered lines inside a narrow strip.
-            int line_h = lv_font_get_line_height(dfont) + lv_font_get_line_height(detail_font);
+            // Round 1.75" and tall e-paper: two centered single-line labels inside a narrow strip.
+            int line_h = model_line_h + detail_line_h;
             int vpad = (L->dash_h - line_h) / 2;
             if (vpad < 0) vpad = 0;
             s_dash_model = mklabel(s_dash, dfont, C_WHITE, "");
             lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_width(s_dash_model, L->dash_w - 2 * pad);
+            lv_obj_set_width(s_dash_model, inner_w);
+            lv_obj_set_height(s_dash_model, model_line_h);   // one line: never wrap before ellipsis
             lv_obj_set_style_text_align(s_dash_model, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_align(s_dash_model, LV_ALIGN_TOP_MID, 0, vpad);
             s_dash_detail = mklabel(s_dash, detail_font, C_DIM, "");
             lv_label_set_long_mode(s_dash_detail, LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_width(s_dash_detail, L->dash_w - 2 * pad);
+            lv_obj_set_width(s_dash_detail, inner_w);
+            lv_obj_set_height(s_dash_detail, detail_line_h);
             lv_obj_set_style_text_align(s_dash_detail, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_align(s_dash_detail, LV_ALIGN_BOTTOM_MID, 0, -vpad);
         } else {
@@ -483,12 +495,14 @@ void ui_init(const char *name)
 
             s_dash_model = mklabel(s_dash, dfont, C_WHITE, "");
             lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_width(s_dash_model, L->dash_w - 2 * pad - 12 - detail_w);
+            lv_obj_set_width(s_dash_model, inner_w - 12 - detail_w);
+            lv_obj_set_height(s_dash_model, model_line_h);   // one line: never wrap before ellipsis
             lv_obj_align(s_dash_model, LV_ALIGN_LEFT_MID, pad + 12, 0);
 
             s_dash_detail = mklabel(s_dash, detail_font, C_DIM, "");
             lv_label_set_long_mode(s_dash_detail, LV_LABEL_LONG_MODE_DOTS);
             lv_obj_set_width(s_dash_detail, detail_w);
+            lv_obj_set_height(s_dash_detail, detail_line_h);
             lv_obj_set_style_text_align(s_dash_detail, LV_TEXT_ALIGN_RIGHT, 0);
             lv_obj_align(s_dash_detail, LV_ALIGN_RIGHT_MID, -pad, 0);
         }
@@ -670,10 +684,16 @@ static void update(bool now)
                 strlcpy(kv, "--", sizeof(kv));
             snprintf(detail, sizeof(detail), "%s tok/s | %s | KV %s", dec, slots, kv);
             const char *model = g_dash.model[0] ? g_dash.model : "-";
-            if (strcmp(lv_label_get_text(s_dash_model), model) != 0)
-                lv_label_set_text(s_dash_model, model);
-            if (strcmp(lv_label_get_text(s_dash_detail), detail) != 0)
-                lv_label_set_text(s_dash_detail, detail);
+            // Compare against the un-ellipsized source caches: DOTS mutates the label's
+            // own text in place (adding "..."), so lv_label_get_text() is not a source.
+            if (strcmp(s_dash_model_text, model) != 0) {
+                strlcpy(s_dash_model_text, model, sizeof(s_dash_model_text));
+                lv_label_set_text(s_dash_model, s_dash_model_text);
+            }
+            if (strcmp(s_dash_detail_text, detail) != 0) {
+                strlcpy(s_dash_detail_text, detail, sizeof(s_dash_detail_text));
+                lv_label_set_text(s_dash_detail, s_dash_detail_text);
+            }
         }
     }
 }

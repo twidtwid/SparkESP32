@@ -349,8 +349,80 @@ class DashStripLayouts(unittest.TestCase):
 
         src = (ROOT / "firmware" / "main" / "ui.c").read_text()
         self.assertIn("LV_LABEL_LONG_MODE_DOTS", src)
-        self.assertIn("strcmp(lv_label_get_text(s_dash_model), model)", src)
-        self.assertIn("strcmp(lv_label_get_text(s_dash_detail), detail)", src)
+
+    def test_dash_strip_single_line_height_and_original_string_cache(self):
+        src = (ROOT / "firmware" / "main" / "ui.c").read_text()
+        # Explicit one-line height on both labels, in both stacked and single-line branches,
+        # mirroring the title label so DOTS ellipsizes on line 1 instead of wrapping.
+        self.assertIn("int model_line_h = lv_font_get_line_height(dfont);", src)
+        self.assertIn("int detail_line_h = lv_font_get_line_height(detail_font);", src)
+        self.assertGreaterEqual(src.count("lv_obj_set_height(s_dash_model, model_line_h);"), 2)
+        self.assertGreaterEqual(src.count("lv_obj_set_height(s_dash_detail, detail_line_h);"), 2)
+        self.assertGreaterEqual(
+            src.count("lv_label_set_long_mode(s_dash_model, LV_LABEL_LONG_MODE_DOTS);"), 2)
+        self.assertGreaterEqual(
+            src.count("lv_label_set_long_mode(s_dash_detail, LV_LABEL_LONG_MODE_DOTS);"), 2)
+        # Source strings are cached before LVGL DOTS mutates the label's own copy; never
+        # compare against lv_label_get_text() for the dash strip.
+        self.assertIn("static char s_dash_model_text[SPARK_DASH_MODEL_MAX + 1];", src)
+        self.assertIn("static char s_dash_detail_text[72];", src)
+        self.assertIn("strcmp(s_dash_model_text, model) != 0", src)
+        self.assertIn("strcmp(s_dash_detail_text, detail) != 0", src)
+        self.assertIn("lv_label_set_text(s_dash_model, s_dash_model_text);", src)
+        self.assertIn("lv_label_set_text(s_dash_detail, s_dash_detail_text);", src)
+        self.assertIn("s_dash_model_text[0] = '\\0';", src)
+        self.assertIn("s_dash_detail_text[0] = '\\0';", src)
+        self.assertNotIn("lv_label_get_text(s_dash_model)", src)
+        self.assertNotIn("lv_label_get_text(s_dash_detail)", src)
+
+        # Max-length model tokens (the realistic Qwen3-235B-A22B-Instruct-2507-FP8 and a
+        # 48-char cap token) across all six boards / all seven layouts. Where they are
+        # wider than the reserved model box, the single-line DOTS label (asserted above)
+        # ellipsizes them on line 1 instead of wrapping or overlapping the detail row.
+        model_h = (ROOT / "firmware" / "main" / "spark_dash.h").read_text()
+        max_len = int(re.search(r"#define\s+SPARK_DASH_MODEL_MAX\s+(\d+)", model_h).group(1))
+        self.assertEqual(max_len, 48)
+        long_models = ["Qwen3-235B-A22B-Instruct-2507-FP8", "Q" * max_len]
+        self.assertEqual(len(long_models[0]), 33)
+        block_entries = {
+            (480, 480): [((480, 480), 0, True)],
+            (466, 466): [((466, 466), 0, True)],
+            (320, 240): [((320, 240), 0, True)],
+            (400, 300): [((400, 300), 0, True)],
+            (792, 272): [((792, 272), 0, False), ((792, 272), 1, True)],
+        }
+        self.assertEqual({b for b, _, _ in sum(block_entries.values(), [])},
+                         {block for block in self.layouts})
+        for _, _, idx, lay in self.entries():
+            m = _dash_metrics(lay)
+            label = f"{lay['w']}x{lay['h']}[{idx}]"
+            self.assertGreater(m["model_w"], 0, label)
+            self.assertGreaterEqual(lay["dash_w"], m["model_w"], label)
+            for model in long_models:
+                self.assertLessEqual(len(model), max_len)
+                width = _text_px(m["font"], model)
+                self.assertGreater(width, 0, label)
+                if width > m["model_w"]:
+                    self.assertIn("LV_LABEL_LONG_MODE_DOTS", src, label)
+                    self.assertIn("lv_obj_set_height(s_dash_model, model_line_h);", src, label)
+
+        # The 33-char Qwen3-235B name is wider than the model box on every board except
+        # the wide 5.79" e-paper (494 px): those layouts rely on the single-line DOTS label.
+        long_name = long_models[0]
+        for block, idx, expect_overflow in [
+                ((480, 480), 0, True), ((466, 466), 0, True), ((320, 240), 0, True),
+                ((400, 300), 0, True), ((792, 272), 0, False), ((792, 272), 1, True)]:
+            lay = self.layouts[block][idx]
+            m = _dash_metrics(lay)
+            width = _text_px(m["font"], long_name)
+            self.assertEqual(width > m["model_w"], expect_overflow, f"{block}[{idx}] width={width:.1f}")
+        # On a stacked strip the model box height is one line, so even a 48-char token
+        # cannot consume the detail row's vertical space.
+        for lay in (self.layouts[(466, 466)][0], self.layouts[(792, 272)][1]):
+            m = _dash_metrics(lay)
+            self.assertTrue(m["stacked"])
+            self.assertLessEqual(FONT_LINE_H[_font_size(m["font"])] * 2, lay["dash_h"])
+            self.assertGreater(_text_px(m["font"], long_models[1]), m["model_w"])
 
     def test_epaper_dash_refresh_hygiene(self):
         src = (ROOT / "firmware" / "main" / "ui.c").read_text()
